@@ -1,0 +1,15 @@
+{
+  "uuid": "dsh-web-tray@local",
+  "name": "DeepSeek Harness",
+  "description": "DeepSeek Harness 顶部栏托盘：显示 Web 服务状态与访问地址，支持打开网页、打开 DSH 终端、重启 Web 服务以及彻底退出。",
+  "shell-version": [
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "51"
+  ],
+  "version": 1
+}

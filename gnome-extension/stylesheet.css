@@ -1,0 +1,18 @@
+/* DeepSeek Harness tray indicator */
+
+.dsh-status-item {
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+.dsh-status-box {
+  spacing: 2px;
+}
+
+.dsh-status-title {
+  font-weight: 700;
+}
+
+.dsh-status-url {
+  font-size: 0.9em;
+}

@@ -1,0 +1,2487 @@
+#!/usr/bin/python3
+"""Control the DeepSeek Harness Web app as a desktop background service.
+
+The desktop launcher, the GNOME top-bar tray, and the DSH terminal all go
+through this script.  It keeps the web server in a private tmux session,
+remembers the tokenized launch URL, and exposes open / terminal / restart /
+quit / status / logs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import pwd
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+APP_NAME = "DeepSeek Harness"
+DEFAULT_PORT = 3080
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_SESSION = "dsh-web"
+DEFAULT_TMUX_SOCKET = "dsh-web"
+ROOT_SESSION = "dsh-web-root"
+ROOT_TMUX_SOCKET = "dsh-web-root"
+DEFAULT_START_TIMEOUT = 60.0
+TRAY_UUID = "dsh-web-tray@local"
+FIREFOX_PROFILE_NAME = "firefox-profile"
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+ENTRY_RE = re.compile(r"^\s*dsh web:\s*(https?://\S+)\s*$", re.MULTILINE)
+TOKEN_URL_RE = re.compile(r"https?://[^\s]+[?&]token=[A-Za-z0-9_\-]+")
+
+HOME = Path.home()
+CONFIG_PATH = Path(
+    os.environ.get("DSH_WEB_CONFIG") or HOME / ".config" / "dsh-web" / "config.json"
+).expanduser()
+
+
+class ManagerError(RuntimeError):
+    """An expected, user-presentable failure."""
+
+
+class PortConflict(ManagerError):
+    """The configured port is occupied by something that is not DSH Web."""
+
+
+def _env(name: str) -> str | None:
+    value = os.environ.get(name)
+    return value if value not in (None, "") else None
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def log_line(message: str) -> None:
+    print(message, flush=True)
+
+
+def err_line(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise ManagerError(f"无法读取 {path}: {exc}") from exc
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ManagerError(f"配置文件 {path} 不是合法 JSON：{exc}") from exc
+    if not isinstance(data, dict):
+        raise ManagerError(f"配置文件 {path} 顶层必须是 JSON 对象")
+    return data
+
+
+def ensure_private_dir(path: Path) -> None:
+    try:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(path, 0o700)
+    except OSError as exc:
+        raise ManagerError(f"无法创建目录 {path}: {exc}") from exc
+
+
+def atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
+    ensure_private_dir(path.parent)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = -1
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except OSError as exc:
+        raise ManagerError(f"无法写入 {path}: {exc}") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
+def read_json_file(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def read_pid_file(path: Path) -> int | None:
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    try:
+        pid = int(value)
+    except ValueError:
+        return None
+    return pid if pid > 1 else None
+
+
+class Config:
+    def __init__(self) -> None:
+        raw = _read_json(CONFIG_PATH)
+
+        def get(key: str, env_name: str, default=None):
+            env_value = _env(env_name)
+            if env_value is not None:
+                return env_value
+            return raw.get(key, default)
+
+        port_value = get("port", "DSH_WEB_PORT", DEFAULT_PORT)
+        try:
+            self.port = int(port_value)
+        except (TypeError, ValueError) as exc:
+            raise ManagerError(f"端口配置无效：{port_value!r}") from exc
+        if not 1 <= self.port <= 65535:
+            raise ManagerError(f"端口配置超出范围：{self.port}")
+
+        self.host = str(get("host", "DSH_WEB_HOST", DEFAULT_HOST)).strip()
+        if not self.host:
+            raise ManagerError("主机地址配置为空")
+
+        self.workdir = Path(str(get("workdir", "DSH_WEB_WORKDIR", HOME))).expanduser()
+        if not self.workdir.is_dir():
+            raise ManagerError(f"工作目录不存在：{self.workdir}")
+
+        self.session = str(get("session", "DSH_WEB_SESSION", DEFAULT_SESSION)).strip()
+        self.tmux_socket = str(
+            get("tmux_socket", "DSH_WEB_TMUX_SOCKET", DEFAULT_TMUX_SOCKET)
+        ).strip()
+        if not self.session or not self.tmux_socket:
+            raise ManagerError("tmux 会话名配置为空")
+        if "/" in self.tmux_socket or "/" in self.session:
+            raise ManagerError("tmux 会话名与 socket 名不能包含 '/'")
+        self.root_session = str(
+            get("root_session", "DSH_WEB_ROOT_SESSION", ROOT_SESSION)
+        ).strip()
+        self.root_tmux_socket = str(
+            get("root_tmux_socket", "DSH_WEB_ROOT_TMUX_SOCKET", ROOT_TMUX_SOCKET)
+        ).strip()
+        if not self.root_session or not self.root_tmux_socket:
+            raise ManagerError("root tmux 会话名配置为空")
+        if "/" in self.root_tmux_socket or "/" in self.root_session:
+            raise ManagerError("root tmux 会话名与 socket 名不能包含 '/'")
+
+        self.dsh_bin = get("dsh_bin", "DSH_WEB_DSH_BIN", None)
+        self.browser = get("browser", "DSH_WEB_BROWSER", None)
+        if isinstance(self.browser, str) and not self.browser.strip():
+            self.browser = None
+        self.firefox_bin = _env("DSH_WEB_FIREFOX_BIN") or shutil.which("firefox")
+        self.firefox_profile = Path(
+            _env("DSH_WEB_FIREFOX_PROFILE")
+            or HOME / ".local" / "share" / "dsh-web" / FIREFOX_PROFILE_NAME
+        ).expanduser()
+        self.dsh_home = Path(_env("DSH_HOME") or HOME / ".dsh").expanduser()
+        try:
+            self.user_name = pwd.getpwuid(os.getuid()).pw_name
+        except KeyError:
+            self.user_name = os.environ.get("USER", "user")
+
+        timeout_value = get("start_timeout", "DSH_WEB_START_TIMEOUT", DEFAULT_START_TIMEOUT)
+        try:
+            self.start_timeout = float(timeout_value)
+        except (TypeError, ValueError) as exc:
+            raise ManagerError(f"启动超时配置无效：{timeout_value!r}") from exc
+        if self.start_timeout <= 0:
+            raise ManagerError("启动超时时间必须大于 0")
+
+        runtime_base = Path(
+            os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/dsh-web-{os.getuid()}"
+        )
+        self.state_dir = Path(
+            _env("DSH_WEB_STATE_DIR") or runtime_base / "dsh-web"
+        ).expanduser()
+        self.state_file = self.state_dir / "state.json"
+        self.lock_file = self.state_dir / "lock"
+        self.launch_file = self.state_dir / "launch.json"
+        self.server_pid_file = self.state_dir / "server.pid"
+        self.notifier_pid_file = self.state_dir / "notifier.pid"
+        self.browser_pid_file = self.state_dir / "browser.pid"
+        self.root_launch_file = self.state_dir / "root-launch.json"
+
+        state_home = Path(
+            os.environ.get("XDG_STATE_HOME") or HOME / ".local" / "state"
+        )
+        self.log_dir = Path(
+            _env("DSH_WEB_LOG_DIR") or state_home / "dsh-web"
+        ).expanduser()
+        self.web_log = self.log_dir / "web.log"
+        self.root_log = self.log_dir / "web-root.log"
+        self.manager_log = self.log_dir / "manager.log"
+
+        notify_value = (_env("DSH_WEB_NOTIFY") or "1").lower()
+        self.notify_enabled = notify_value not in ("0", "false", "no", "off")
+        notify_send = _env("DSH_WEB_NOTIFY_SEND") or shutil.which("notify-send")
+        self.notify_send = notify_send if notify_send and os.access(notify_send, os.X_OK) else None
+        self.icon_path = self._find_icon()
+
+    def _find_icon(self) -> Path:
+        candidates = [
+            HOME / ".local/share/icons/hicolor/512x512/apps/dsh-web.png",
+            Path(__file__).resolve().parent.parent
+            / "share/icons/hicolor/512x512/apps/dsh-web.png",
+        ]
+        for path in candidates:
+            if path.is_file():
+                return path
+        return candidates[0]
+
+
+def log_event(cfg: Config, message: str) -> None:
+    try:
+        ensure_private_dir(cfg.log_dir)
+        with open(cfg.manager_log, "a", encoding="utf-8") as handle:
+            handle.write(f"[{now_iso()}] {message}\n")
+    except OSError:
+        pass
+
+
+def rotate_log_file(path: Path, keep_size: int = 0) -> None:
+    with contextlib.suppress(OSError):
+        if path.exists() and path.stat().st_size > keep_size:
+            os.replace(path, path.with_name(path.name + ".prev"))
+
+
+def notify(cfg: Config, title: str, body: str, urgency: str = "normal") -> None:
+    if not cfg.notify_enabled:
+        return
+    notifier = shutil.which("notify-send")
+    if not notifier:
+        return
+    if not (
+        os.environ.get("DISPLAY")
+        or os.environ.get("WAYLAND_DISPLAY")
+        or os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+    ):
+        return
+    args = [notifier, "-a", APP_NAME, "-u", urgency, "-t", "6000"]
+    if cfg.icon_path.is_file():
+        args += ["-i", str(cfg.icon_path)]
+    args += [title, body]
+    with contextlib.suppress(Exception):
+        subprocess.run(
+            args,
+            check=False,
+            timeout=4,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def state_text(data: dict) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+
+
+def write_state(cfg: Config, data: dict) -> None:
+    ensure_private_dir(cfg.state_dir)
+    atomic_write(cfg.state_file, state_text(data), 0o600)
+
+
+def read_state(cfg: Config) -> dict | None:
+    return read_json_file(cfg.state_file)
+
+
+def clear_runtime_files(cfg: Config) -> None:
+    for path in (cfg.state_file, cfg.server_pid_file, cfg.launch_file):
+        with contextlib.suppress(OSError):
+            path.unlink()
+
+
+@contextlib.contextmanager
+def locked(cfg: Config):
+    ensure_private_dir(cfg.state_dir)
+    fd = os.open(cfg.lock_file, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def process_cmdline(pid: int) -> str:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return ""
+    return " ".join(part.decode("utf-8", "replace") for part in raw.split(b"\0") if part)
+
+
+def process_name(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/comm").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def process_uid(pid: int) -> int | None:
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("Uid:"):
+                return int(line.split()[1])
+    except (OSError, IndexError, ValueError):
+        return None
+    return None
+
+
+def process_alive(pid: int | None) -> bool:
+    if not pid or pid <= 1:
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        state = stat.rsplit(")", 1)[1].split()[0]
+        if state == "Z":
+            return False
+    except (OSError, IndexError):
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def is_dsh_process(pid: int) -> bool:
+    cmdline = process_cmdline(pid)
+    if not cmdline:
+        return False
+    low = cmdline.lower()
+    if "dsh-webctl" in low:
+        return False
+    if "web" not in low:
+        return False
+    return (
+        "node_modules/.bin/dsh" in low
+        or "@deepseek-ai/dsh" in low
+        or "/dsh/" in low
+        or "dsh/lib/bin.js" in low
+        or re.search(r"(?:^|/)dsh(?:@\S+)?(?:\s|$)", low) is not None
+    )
+
+
+def port_open(host: str, port: int, timeout: float = 0.35) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def listener_pid(port: int) -> int | None:
+    ss = shutil.which("ss")
+    if not ss:
+        return None
+    try:
+        result = subprocess.run(
+            [ss, "-H", "-ltnp", f"sport = :{port}"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=4,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    match = re.search(r"pid=(\d+)", result.stdout)
+    return int(match.group(1)) if match else None
+
+
+def host_for_url(host: str) -> str:
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
+
+
+def base_url(cfg: Config) -> str:
+    return f"http://{host_for_url(cfg.host)}:{cfg.port}/"
+
+
+def base_from_entry(entry_url: str) -> str:
+    parts = urllib.parse.urlsplit(entry_url)
+    path = parts.path or "/"
+    if not path.endswith("/"):
+        path += "/"
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def probe_dsh(url: str, timeout: float = 2.0) -> bool:
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _NoRedirect()
+    )
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "dsh-webctl/1.0"}
+    )
+    try:
+        response = opener.open(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        try:
+            body = exc.read(65536)
+        except Exception:
+            body = b""
+    except Exception:
+        return False
+    else:
+        with response:
+            code = response.status
+            try:
+                body = response.read(65536)
+            except Exception:
+                body = b""
+    if code not in (200, 401, 403):
+        return False
+    text = body.decode("utf-8", "replace").lower()
+    return any(
+        marker in text
+        for marker in (
+            "connect to this host",
+            "deepseek harness",
+            "authenticationtitle",
+            "dsh-boot-bg",
+        )
+    )
+
+
+def _env_path(prefix: str | None) -> str:
+    parts: list[str] = []
+    if prefix:
+        parts.append(str(Path(prefix).parent))
+    parts += [
+        str(HOME / ".local" / "bin"),
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]
+    existing = os.environ.get("PATH", "")
+    if existing:
+        parts.extend(existing.split(os.pathsep))
+    deduped: list[str] = []
+    for part in parts:
+        if part and part not in deduped:
+            deduped.append(part)
+    return os.pathsep.join(deduped)
+
+
+def service_env(prefix: str | None = None) -> dict[str, str]:
+    env = os.environ.copy()
+    env["PATH"] = _env_path(prefix)
+    env.setdefault("HOME", str(HOME))
+    env.setdefault("LANG", "C.UTF-8")
+    env.setdefault("TERM", "xterm-256color")
+    return env
+
+
+def resolve_dsh(cfg: Config) -> list[str]:
+    explicit: list[str] = []
+    for source, value in (("环境变量 DSH_WEB_DSH_BIN", _env("DSH_WEB_DSH_BIN")), ("配置 dsh_bin", cfg.dsh_bin)):
+        if value:
+            path = Path(str(value)).expanduser()
+            if path.is_file() and os.access(path, os.X_OK):
+                explicit.append(str(path))
+            else:
+                log_event(cfg, f"{source} 指向的 dsh 不可执行：{path}，将自动查找")
+
+    candidates: list[str] = list(explicit)
+    local_dsh = HOME / ".local" / "bin" / "dsh"
+    if local_dsh.is_file() and os.access(local_dsh, os.X_OK):
+        candidates.append(str(local_dsh))
+    which_dsh = shutil.which("dsh")
+    if which_dsh:
+        candidates.append(which_dsh)
+
+    npx_bins = sorted(
+        HOME.glob(".npm/_npx/*/node_modules/.bin/dsh"),
+        key=lambda path: path.stat().st_mtime if path.exists() else 0,
+        reverse=True,
+    )
+    for candidate in npx_bins:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            candidates.append(str(candidate))
+
+    seen: set[str] = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if os.access(candidate, os.X_OK):
+            return [candidate]
+
+    npx = shutil.which("npx")
+    if npx:
+        log_event(cfg, "未找到已安装的 dsh，回退到 npx --yes @deepseek-ai/dsh@alpha")
+        return [npx, "--yes", "@deepseek-ai/dsh@alpha"]
+
+    raise ManagerError(
+        "找不到 dsh 命令。请先在终端运行 `npx @deepseek-ai/dsh@alpha --version`，"
+        "或在配置中设置 dsh_bin。"
+    )
+
+
+def build_dsh_command(cfg: Config) -> list[str]:
+    prefix = resolve_dsh(cfg)
+    return prefix + [
+        "web",
+        "--no-open",
+        "--host",
+        cfg.host,
+        "--port",
+        str(cfg.port),
+    ]
+
+
+def tmux_binary() -> str:
+    tmux = shutil.which("tmux")
+    if not tmux:
+        raise ManagerError("找不到 tmux，无法在后台终端中运行 DSH Web。")
+    return tmux
+
+
+def tmux_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("TMUX", None)
+    env.pop("TMUX_PANE", None)
+    return env
+
+
+def tmux_run(cfg: Config, args: list[str], timeout: float = 6.0):
+    tmux = shutil.which("tmux")
+    if not tmux:
+        return None
+    try:
+        return subprocess.run(
+            [tmux, "-L", cfg.tmux_socket, *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=tmux_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def session_exists(cfg: Config) -> bool:
+    result = tmux_run(cfg, ["has-session", "-t", cfg.session], timeout=4.0)
+    return bool(result is not None and result.returncode == 0)
+
+
+def tmux_pane_pid(cfg: Config) -> int | None:
+    result = tmux_run(
+        cfg, ["list-panes", "-t", cfg.session, "-F", "#{pane_pid}"], timeout=4.0
+    )
+    if result is None or result.returncode != 0:
+        return None
+    for line in result.stdout.splitlines():
+        try:
+            pid = int(line.strip())
+        except ValueError:
+            continue
+        if pid > 1:
+            return pid
+    return None
+
+
+def kill_tmux_session(cfg: Config) -> None:
+    if not session_exists(cfg):
+        return
+    tmux_run(cfg, ["kill-session", "-t", cfg.session], timeout=6.0)
+
+
+def rotate_web_log(cfg: Config) -> None:
+    ensure_private_dir(cfg.log_dir)
+    rotate_log_file(cfg.web_log, keep_size=0)
+    rotate_log_file(cfg.manager_log, keep_size=512 * 1024)
+
+
+def write_launch(cfg: Config, dsh_cmd: list[str]) -> None:
+    ensure_private_dir(cfg.state_dir)
+    data = {
+        "dsh_cmd": dsh_cmd,
+        "workdir": str(cfg.workdir),
+        "port": cfg.port,
+        "host": cfg.host,
+        "session": cfg.session,
+        "tmux_socket": cfg.tmux_socket,
+        "log": str(cfg.web_log),
+        "state_file": str(cfg.state_file),
+        "server_pid_file": str(cfg.server_pid_file),
+        "launch_file": str(cfg.launch_file),
+    }
+    atomic_write(cfg.launch_file, json.dumps(data, ensure_ascii=False, indent=2) + "\n", 0o600)
+
+
+def read_web_log(cfg: Config, max_bytes: int = 200_000) -> str:
+    try:
+        data = cfg.web_log.read_bytes()[-max_bytes:]
+    except OSError:
+        return ""
+    return ANSI_RE.sub("", data.decode("utf-8", "replace"))
+
+
+def read_log_file(path: Path, max_bytes: int = 200_000) -> str:
+    try:
+        data = path.read_bytes()[-max_bytes:]
+    except OSError:
+        return ""
+    return ANSI_RE.sub("", data.decode("utf-8", "replace"))
+
+
+def tail_log_file(path: Path, lines: int = 14) -> str:
+    rows = [line for line in read_log_file(path, max_bytes=100_000).splitlines() if line.strip()]
+    return "\n".join(rows[-lines:])
+
+
+def extract_entry_url(log_text: str) -> str | None:
+    match = ENTRY_RE.search(log_text)
+    if match:
+        return match.group(1).strip()
+    match = TOKEN_URL_RE.search(log_text)
+    if match:
+        return match.group(0).strip()
+    return None
+
+
+def log_tail(cfg: Config, lines: int = 14) -> str:
+    text = read_web_log(cfg, max_bytes=100_000)
+    rows = [line for line in text.splitlines() if line.strip()]
+    return "\n".join(rows[-lines:])
+
+
+def wait_until_port_closed(cfg: Config, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not port_open(cfg.host, cfg.port):
+            return True
+        time.sleep(0.2)
+    return not port_open(cfg.host, cfg.port)
+
+
+def detect_existing_dsh(cfg: Config, wait_seconds: float = 0.0) -> dict | None:
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    base = base_url(cfg)
+    while True:
+        pid = listener_pid(cfg.port)
+        if pid is None:
+            if not port_open(cfg.host, cfg.port):
+                return None
+            if probe_dsh(base):
+                return {"pid": None, "url": base}
+            if time.monotonic() >= deadline:
+                raise PortConflict(
+                    f"端口 {cfg.port} 已被占用，但无法识别占用进程，也不是 DeepSeek Harness Web。"
+                )
+        elif is_dsh_process(pid):
+            if probe_dsh(base):
+                return {"pid": pid, "url": base}
+            if time.monotonic() >= deadline:
+                raise ManagerError(
+                    f"检测到 DSH 进程（PID {pid}）占用端口 {cfg.port}，但 Web 界面尚未就绪。"
+                    "请稍后重试；如果持续失败，请查看其终端输出。"
+                )
+        else:
+            name = process_name(pid) or "未知程序"
+            detail = process_cmdline(pid)[:140]
+            raise PortConflict(
+                f"端口 {cfg.port} 已被其他程序占用（PID {pid}，{name}）：{detail}"
+            )
+        if time.monotonic() >= deadline:
+            raise PortConflict(f"端口 {cfg.port} 被占用，但探测不到 DeepSeek Harness Web。")
+        time.sleep(0.3)
+
+
+def external_state(cfg: Config, info: dict) -> dict:
+    url = str(info.get("url") or base_url(cfg))
+    state = {
+        "running": True,
+        "managed": False,
+        "url": url,
+        "entry_url": url,
+        "port": cfg.port,
+        "host": cfg.host,
+        "pid": info.get("pid"),
+        "session": None,
+        "started_at": now_iso(),
+        "log": None,
+    }
+    write_state(cfg, state)
+    log_event(
+        cfg,
+        f"adopted external DSH Web at {url} (pid={info.get('pid')})",
+    )
+    return state
+
+
+def recover_managed(cfg: Config) -> dict | None:
+    if not session_exists(cfg):
+        return None
+    log_text = read_web_log(cfg)
+    entry_url = extract_entry_url(log_text)
+    base = base_from_entry(entry_url) if entry_url else base_url(cfg)
+    if not probe_dsh(base):
+        return None
+    pid = read_pid_file(cfg.server_pid_file) or tmux_pane_pid(cfg)
+    state = {
+        "running": True,
+        "managed": True,
+        "url": base,
+        "entry_url": entry_url or base,
+        "port": cfg.port,
+        "host": cfg.host,
+        "pid": pid,
+        "session": cfg.session,
+        "started_at": now_iso(),
+        "log": str(cfg.web_log),
+    }
+    write_state(cfg, state)
+    log_event(cfg, f"recovered running managed DSH Web at {base} (pid={pid})")
+    return state
+
+
+def recover_root(cfg: Config) -> dict | None:
+    if not cfg.root_launch_file.exists():
+        return None
+    listener = listener_pid(cfg.port)
+    if listener is None or process_uid(listener) != 0:
+        return None
+    entry_url = extract_entry_url(read_log_file(cfg.root_log))
+    if not entry_url:
+        return None
+    base = base_from_entry(entry_url)
+    if not probe_dsh(base):
+        return None
+    state = {
+        "running": True,
+        "managed": True,
+        "root": True,
+        "url": base,
+        "entry_url": entry_url,
+        "port": cfg.port,
+        "host": cfg.host,
+        "pid": listener,
+        "session": cfg.root_session,
+        "root_socket": cfg.root_tmux_socket,
+        "started_at": now_iso(),
+        "log": str(cfg.root_log),
+    }
+    write_state(cfg, state)
+    log_event(cfg, f"recovered running root DSH Web at {base}")
+    return state
+
+
+def wait_for_service(cfg: Config) -> tuple[str, str, int | None]:
+    deadline = time.monotonic() + cfg.start_timeout
+    entry_url: str | None = None
+    base: str | None = None
+    while time.monotonic() < deadline:
+        if not session_exists(cfg):
+            tail = log_tail(cfg)
+            raise ManagerError(
+                "DSH Web 启动后立即退出。"
+                + (f" 日志末尾：\n{tail}" if tail else f" 请查看日志：{cfg.web_log}")
+            )
+        log_text = read_web_log(cfg)
+        if entry_url is None:
+            found = extract_entry_url(log_text)
+            if found:
+                entry_url = found
+                base = base_from_entry(found)
+        if entry_url and base and probe_dsh(base):
+            pid = None
+            for _ in range(8):
+                pid = read_pid_file(cfg.server_pid_file)
+                if pid:
+                    break
+                time.sleep(0.1)
+            if pid is None:
+                pid = tmux_pane_pid(cfg) or listener_pid(cfg.port)
+            return entry_url, base, pid
+        time.sleep(0.25)
+
+    tail = log_tail(cfg)
+    kill_tmux_session(cfg)
+    wait_until_port_closed(cfg, 4.0)
+    clear_runtime_files(cfg)
+    raise ManagerError(
+        f"等待 DSH Web 就绪超时（{cfg.start_timeout:.0f} 秒）。"
+        + (f" 日志末尾：\n{tail}" if tail else f" 请查看日志：{cfg.web_log}")
+    )
+
+
+def start_fresh_managed(cfg: Config) -> dict:
+    tmux = tmux_binary()
+    dsh_cmd = build_dsh_command(cfg)
+    ensure_private_dir(cfg.log_dir)
+    rotate_web_log(cfg)
+    clear_runtime_files(cfg)
+    with contextlib.suppress(OSError):
+        cfg.root_launch_file.unlink()
+    write_launch(cfg, dsh_cmd)
+    log_event(cfg, f"starting DSH Web on {cfg.host}:{cfg.port} via {' '.join(dsh_cmd)}")
+
+    command = [
+        tmux,
+        "-L",
+        cfg.tmux_socket,
+        "-f",
+        "/dev/null",
+        "new-session",
+        "-d",
+        "-s",
+        cfg.session,
+        "-n",
+        "dsh-web",
+        "-c",
+        str(cfg.workdir),
+        str(Path(__file__).resolve()),
+        "_serve",
+        "--launch",
+        str(cfg.launch_file),
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=tmux_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        clear_runtime_files(cfg)
+        raise ManagerError(f"无法启动 tmux 后台终端：{exc}") from exc
+    if result.returncode != 0:
+        clear_runtime_files(cfg)
+        detail = (result.stderr or result.stdout or "").strip()
+        raise ManagerError(f"无法启动 tmux 会话：{detail or '未知错误'}")
+
+    try:
+        entry_url, base, pid = wait_for_service(cfg)
+    except Exception:
+        kill_tmux_session(cfg)
+        wait_until_port_closed(cfg, 4.0)
+        clear_runtime_files(cfg)
+        raise
+
+    state = {
+        "running": True,
+        "managed": True,
+        "url": base,
+        "entry_url": entry_url,
+        "port": cfg.port,
+        "host": cfg.host,
+        "pid": pid,
+        "session": cfg.session,
+        "started_at": now_iso(),
+        "log": str(cfg.web_log),
+    }
+    write_state(cfg, state)
+    log_event(cfg, f"DSH Web ready at {base} (pid={pid})")
+    return state
+
+
+def ensure_running(cfg: Config) -> dict:
+    state = read_state(cfg)
+    if state and state.get("running"):
+        base = str(state.get("url") or base_url(cfg))
+        if probe_dsh(base):
+            return state
+        log_event(cfg, f"stale state file (no response from {base})")
+        if state.get("root"):
+            if port_open(cfg.host, cfg.port):
+                raise ManagerError(
+                    f"root 模式的 DSH Web 仍占用端口 {cfg.port}，但界面无响应。"
+                    "请在托盘点“以 root 重启 DSH”或“彻底退出”。"
+                )
+            clear_runtime_files(cfg)
+            with contextlib.suppress(OSError):
+                cfg.root_launch_file.unlink()
+            state = None
+        elif not session_exists(cfg):
+            clear_runtime_files(cfg)
+            state = None
+
+    root_recovered = recover_root(cfg)
+    if root_recovered:
+        return root_recovered
+
+    if session_exists(cfg):
+        recovered = recover_managed(cfg)
+        if recovered:
+            return recovered
+        log_event(cfg, "tmux session exists but DSH Web is unhealthy; recreating")
+        kill_tmux_session(cfg)
+        wait_until_port_closed(cfg, 5.0)
+        clear_runtime_files(cfg)
+
+    existing = detect_existing_dsh(
+        cfg, wait_seconds=8.0 if port_open(cfg.host, cfg.port) else 0.0
+    )
+    if existing:
+        return external_state(cfg, existing)
+
+    if port_open(cfg.host, cfg.port):
+        raise PortConflict(
+            f"端口 {cfg.port} 已被占用，但无法确认它是 DeepSeek Harness Web。"
+        )
+    return start_fresh_managed(cfg)
+
+
+FIREFOX_USER_PREFS = """// Managed by dsh-webctl: keep the dedicated DSH window free of onboarding.
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("browser.startup.page", 0);
+user_pref("browser.startup.homepage", "about:blank");
+user_pref("browser.tabs.warnOnClose", false);
+user_pref("browser.sessionstore.resume_from_crash", false);
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
+"""
+
+
+def ensure_firefox_profile(cfg: Config) -> None:
+    profile = cfg.firefox_profile
+    ensure_private_dir(profile)
+    prefs = profile / "user.js"
+    try:
+        existing = prefs.read_text(encoding="utf-8") if prefs.exists() else ""
+    except OSError:
+        existing = ""
+    if "Managed by dsh-webctl" not in existing:
+        atomic_write(prefs, FIREFOX_USER_PREFS, 0o600)
+
+
+def firefox_profile_pids(cfg: Config) -> list[int]:
+    """Return PIDs of Firefox processes using the dedicated DSH profile."""
+    profile = os.path.abspath(str(cfg.firefox_profile))
+    profile_real = os.path.realpath(profile)
+    uid = os.getuid()
+    found: list[int] = []
+
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == os.getpid():
+            continue
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip().lower()
+            if "firefox" not in comm:
+                continue
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        args = [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+        matched = False
+        for index, arg in enumerate(args):
+            candidate = None
+            if arg in ("--profile", "-profile") and index + 1 < len(args):
+                candidate = args[index + 1]
+            elif arg.startswith("--profile="):
+                candidate = arg.split("=", 1)[1]
+            if not candidate:
+                continue
+            candidate = os.path.abspath(os.path.expanduser(candidate))
+            if candidate in (profile, profile_real) or os.path.realpath(candidate) == profile_real:
+                matched = True
+                break
+        if matched:
+            found.append(pid)
+    return sorted(found)
+
+
+def firefox_running(cfg: Config) -> bool:
+    return bool(firefox_profile_pids(cfg))
+
+
+def _record_browser_pid(cfg: Config, pid: int) -> None:
+    with contextlib.suppress(OSError):
+        atomic_write(cfg.browser_pid_file, f"{pid}\n", 0o600)
+
+
+def open_firefox_dedicated(cfg: Config, url: str) -> bool:
+    """Open the DSH UI in its own Firefox profile/window.
+
+    A dedicated profile keeps the DSH page isolated from the user's normal
+    Firefox windows, which lets `quit` close exactly this client and nothing
+    else.  It also avoids xdg-open's blocking/timeout behaviour that used to
+    open a second client.
+    """
+    firefox = cfg.firefox_bin
+    if not firefox:
+        return False
+    if not os.access(firefox, os.X_OK):
+        log_event(cfg, f"firefox is not executable: {firefox}")
+        return False
+
+    ensure_firefox_profile(cfg)
+    env = service_env()
+    profile = str(cfg.firefox_profile)
+    pids = firefox_profile_pids(cfg)
+
+    if pids:
+        # The dedicated instance is already open.  Hand the URL to it instead
+        # of spawning a second Firefox instance/window.
+        log_event(cfg, f"opening DSH Web in existing dedicated Firefox (pid={pids[0]})")
+        cmd = [firefox, "--profile", profile, "--new-tab", url]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            log_event(cfg, f"firefox remote open failed: {exc}")
+            return False
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            return True
+        return proc.returncode == 0 or firefox_running(cfg)
+
+    log_event(cfg, "launching dedicated DSH Firefox window")
+    cmd = [firefox, "--no-remote", "--profile", profile, "--new-window", url]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        log_event(cfg, f"firefox launch failed: {exc}")
+        return False
+
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        time.sleep(0.25)
+        pids = firefox_profile_pids(cfg)
+        if pids:
+            main_pid = proc.pid if proc.pid in pids else pids[0]
+            _record_browser_pid(cfg, main_pid)
+            return True
+        if proc.poll() is not None:
+            if firefox_running(cfg):
+                return True
+            log_event(cfg, f"firefox exited during startup (rc={proc.returncode})")
+            return False
+    if proc.poll() is None:
+        _record_browser_pid(cfg, proc.pid)
+        return True
+    return firefox_running(cfg)
+
+
+def close_dsh_browser(cfg: Config, timeout: float = 6.0) -> bool:
+    """Close only the dedicated DSH Firefox window/profile, never other pages."""
+    pids = firefox_profile_pids(cfg)
+    if not pids:
+        with contextlib.suppress(OSError):
+            cfg.browser_pid_file.unlink()
+        return False
+
+    log_event(cfg, f"closing dedicated DSH Firefox window (pids={pids})")
+    for pid in pids:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGTERM)
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not firefox_profile_pids(cfg):
+            break
+        time.sleep(0.2)
+
+    for pid in firefox_profile_pids(cfg):
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        cfg.browser_pid_file.unlink()
+    return True
+
+
+def _run_launcher(cfg: Config, argv: list[str], timeout: float, label: str) -> None:
+    """Run one browser launcher, but never retry a command that may have opened it."""
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=service_env(),
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise ManagerError(f"浏览器启动命令 {label} 无法执行：{exc}") from exc
+
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # xdg-open may legitimately wait for the browser.  Do not kill it and
+        # do not run a fallback launcher: that is what caused duplicate opens.
+        log_event(cfg, f"browser launcher {label} still running after {timeout:.0f}s; treating as opened")
+        return
+    if rc != 0:
+        raise ManagerError(f"浏览器启动命令 {label} 失败（退出码 {rc}）。")
+
+
+def open_browser(cfg: Config, url: str, dedicated: bool = False) -> None:
+    if dedicated and cfg.firefox_bin and not cfg.browser:
+        if open_firefox_dedicated(cfg, url):
+            return
+        if firefox_profile_pids(cfg):
+            raise ManagerError("DSH 专用 Firefox 窗口已经打开，但无法在其中打开页面。")
+        log_event(cfg, "dedicated Firefox launch failed; trying the default browser once")
+
+    if cfg.browser:
+        try:
+            base = shlex.split(str(cfg.browser))
+        except ValueError as exc:
+            raise ManagerError(f"浏览器配置无法解析：{exc}") from exc
+        if not base:
+            raise ManagerError("浏览器配置为空")
+        _run_launcher(cfg, base + [url], 20, str(cfg.browser))
+        return
+
+    xdg_open = shutil.which("xdg-open")
+    if xdg_open:
+        _run_launcher(cfg, [xdg_open, url], 30, "xdg-open")
+        return
+    gio = shutil.which("gio")
+    if gio:
+        _run_launcher(cfg, [gio, "open", url], 30, "gio open")
+        return
+    firefox = cfg.firefox_bin or shutil.which("firefox")
+    if firefox:
+        _run_launcher(cfg, [firefox, url], 8, "firefox")
+        return
+    raise ManagerError(
+        "无法在浏览器中打开 DeepSeek Harness：没有可用的浏览器启动命令。"
+        f"你可以手动访问 {url.split('?', 1)[0]}"
+    )
+
+
+def open_state_browser(cfg: Config, state: dict) -> str:
+    """Open the UI for an existing/started state and return the base URL."""
+    url = str(state.get("entry_url") or state.get("url") or base_url(cfg))
+    base = str(state.get("url") or base_url(cfg))
+    dedicated = bool(
+        cfg.firefox_bin
+        and not cfg.browser
+        and state.get("managed")
+        and "token=" in url
+    )
+    open_browser(cfg, url, dedicated=dedicated)
+    log_event(cfg, f"opened DSH Web in browser: {base}")
+    return base
+
+
+def cmd_open(cfg: Config, args) -> int:
+    with locked(cfg):
+        state = ensure_running(cfg)
+        ensure_notifier(cfg)
+        base = str(state.get("url") or base_url(cfg))
+        if not args.no_browser:
+            open_state_browser(cfg, state)
+        else:
+            log_event(cfg, f"open --no-browser: {base}")
+    log_line(f"DeepSeek Harness Web：{base}")
+    if not state.get("managed") and not getattr(args, "no_browser", False):
+        log_line("提示：当前实例由外部终端启动；如浏览器要求连接令牌，请使用原终端打印的链接。")
+    return 0
+
+
+def _signal_listener(cfg: Config, pid: int, sig: int) -> bool:
+    try:
+        os.kill(pid, sig)
+        return True
+    except ProcessLookupError:
+        return True
+    except PermissionError as exc:
+        raise ManagerError(f"无权向 DSH 进程 PID {pid} 发送信号：{exc}") from exc
+    except OSError:
+        return False
+
+
+def terminate_external_dsh(cfg: Config, timeout: float = 10.0) -> bool:
+    """Ask the process listening on the configured port to stop, escalating if needed."""
+    deadline = time.monotonic() + timeout
+    first_signal_at: float | None = None
+    kill_sent = False
+    signaled_pids: set[int] = set()
+
+    while time.monotonic() < deadline:
+        if not port_open(cfg.host, cfg.port):
+            return True
+        pid = listener_pid(cfg.port)
+        if pid is None:
+            time.sleep(0.2)
+            continue
+        if not is_dsh_process(pid):
+            log_event(cfg, f"port {cfg.port} is now owned by non-DSH pid {pid}; not killing it")
+            return False
+        if pid not in signaled_pids:
+            if _signal_listener(cfg, pid, signal.SIGTERM):
+                signaled_pids.add(pid)
+                first_signal_at = time.monotonic()
+                log_event(cfg, f"sent SIGTERM to DSH Web pid {pid}")
+                time.sleep(0.2)
+                continue
+        if not kill_sent and first_signal_at and time.monotonic() - first_signal_at > 5.0:
+            kill_sent = True
+            if _signal_listener(cfg, pid, signal.SIGKILL):
+                log_event(cfg, f"sent SIGKILL to DSH Web pid {pid}")
+        time.sleep(0.2)
+    return not port_open(cfg.host, cfg.port)
+
+
+def is_notifier_process(pid: int) -> bool:
+    cmdline = process_cmdline(pid)
+    return "dsh-webctl" in cmdline and "_notify" in cmdline
+
+
+def tray_extension_active(cfg: Config) -> bool:
+    """True only when the GNOME Shell tray extension is live in this session."""
+    exe = shutil.which("gnome-extensions")
+    if not exe:
+        return False
+    try:
+        result = subprocess.run(
+            [exe, "list", "--enabled"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=3,
+            env=service_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    # Treat any DSH tray UUID as the tray: this keeps upgrade migrations
+    # (e.g. a legacy UUID still loaded in the current shell) from also
+    # spawning the notification-area fallback.
+    return any(
+        uuid == TRAY_UUID or uuid.startswith("dsh-web-tray@")
+        for uuid in result.stdout.split()
+    )
+
+
+def stop_notifier(cfg: Config) -> None:
+    pid = read_pid_file(cfg.notifier_pid_file)
+    if not pid:
+        return
+    if pid == os.getppid() and is_notifier_process(pid):
+        # This command was launched by the notification helper itself; let the
+        # helper finish and clean up its own PID file.
+        return
+    if is_notifier_process(pid):
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGTERM)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and process_alive(pid):
+            time.sleep(0.1)
+        if process_alive(pid) and is_notifier_process(pid):
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+        log_event(cfg, f"stopped notification helper pid {pid}")
+    with contextlib.suppress(OSError):
+        cfg.notifier_pid_file.unlink()
+
+
+def ensure_notifier(cfg: Config) -> None:
+    """Start the notification-area fallback when the tray extension is not live.
+
+    GNOME 51 only discovers new extensions at session start.  Until the user's
+    next login the resident notification provides the same "彻底退出" control
+    in the notification area.
+    """
+    if not cfg.notify_enabled:
+        return
+    if tray_extension_active(cfg):
+        return
+    if not cfg.notify_send:
+        return
+    if not port_open(cfg.host, cfg.port):
+        return
+
+    pid = read_pid_file(cfg.notifier_pid_file)
+    if pid and process_alive(pid) and is_notifier_process(pid):
+        return
+    with contextlib.suppress(OSError):
+        cfg.notifier_pid_file.unlink()
+    try:
+        subprocess.Popen(
+            [str(Path(__file__).resolve()), "_notify"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=service_env(),
+            start_new_session=True,
+        )
+        log_event(cfg, "started notification-area fallback (tray extension not active)")
+    except OSError as exc:
+        log_event(cfg, f"unable to start notification helper: {exc}")
+
+
+def root_mode_active(cfg: Config) -> bool:
+    state = read_state(cfg)
+    if state and state.get("root"):
+        return True
+    return not state and cfg.root_launch_file.exists()
+
+
+def _root_launch_data(cfg: Config, dsh_cmd: list[str]) -> dict:
+    return {
+        "dsh_cmd": dsh_cmd,
+        "workdir": str(cfg.workdir),
+        "host": cfg.host,
+        "port": cfg.port,
+        "log": str(cfg.root_log),
+        "user_home": str(HOME),
+        "user_uid": os.getuid(),
+        "user_gid": os.getgid(),
+        "user_name": cfg.user_name,
+        "dsh_home": str(cfg.dsh_home),
+        "socket": cfg.root_tmux_socket,
+        "session": cfg.root_session,
+    }
+
+
+def write_root_launch(cfg: Config, dsh_cmd: list[str]) -> None:
+    ensure_private_dir(cfg.state_dir)
+    atomic_write(
+        cfg.root_launch_file,
+        json.dumps(_root_launch_data(cfg, dsh_cmd), ensure_ascii=False, indent=2) + "\n",
+        0o600,
+    )
+
+
+def _run_root_helper(cfg: Config, action: str, timeout: float = 180.0) -> None:
+    pkexec = shutil.which("pkexec")
+    if not pkexec:
+        raise ManagerError("找不到 pkexec，无法请求 root 权限。")
+    ctl = str(Path(__file__).resolve())
+    python = sys.executable or "/usr/bin/python3"
+    argv = [pkexec, python, ctl, action, "--launch", str(cfg.root_launch_file)]
+    log_event(cfg, f"invoking root helper {action} via pkexec")
+    try:
+        result = subprocess.run(
+            argv,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=service_env(),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ManagerError("等待管理员授权超时，root 操作未执行。") from exc
+    except OSError as exc:
+        raise ManagerError(f"无法启动 pkexec：{exc}") from exc
+    if result.returncode == 0:
+        return
+    detail = (result.stderr or result.stdout or "").strip()
+    if result.returncode == 126:
+        message = "管理员授权已取消，未执行 root 操作。"
+    elif result.returncode == 127:
+        message = "无法请求管理员授权（缺少可用的 polkit 认证代理）。"
+    else:
+        message = f"root 操作失败（退出码 {result.returncode}）"
+    if detail:
+        message += f"：{detail[:300]}"
+    raise ManagerError(message)
+
+
+def wait_for_root_service(cfg: Config) -> tuple[str, str, int | None]:
+    deadline = time.monotonic() + cfg.start_timeout
+    while time.monotonic() < deadline:
+        log_text = read_log_file(cfg.root_log)
+        entry_url = extract_entry_url(log_text)
+        if entry_url:
+            base = base_from_entry(entry_url)
+            if probe_dsh(base):
+                return entry_url, base, listener_pid(cfg.port)
+        time.sleep(0.25)
+    tail = tail_log_file(cfg.root_log)
+    raise ManagerError(
+        f"等待 root DSH Web 就绪超时（{cfg.start_timeout:.0f} 秒）。"
+        + (f" 日志末尾：\n{tail}" if tail else f" 请查看日志：{cfg.root_log}")
+    )
+
+
+def restart_as_root_locked(cfg: Config) -> dict:
+    was_browser = firefox_running(cfg)
+    dsh_cmd = build_dsh_command(cfg)
+    ensure_private_dir(cfg.log_dir)
+    rotate_log_file(cfg.root_log, keep_size=0)
+    atomic_write(cfg.root_log, "", 0o600)
+    write_root_launch(cfg, dsh_cmd)
+    log_event(cfg, f"requesting root DSH Web on {cfg.host}:{cfg.port} via pkexec")
+    _run_root_helper(cfg, "_root-start", timeout=180.0)
+
+    if was_browser:
+        close_dsh_browser(cfg)
+    try:
+        entry_url, base, pid = wait_for_root_service(cfg)
+    except Exception:
+        with contextlib.suppress(ManagerError):
+            _run_root_helper(cfg, "_root-stop", timeout=180.0)
+        with contextlib.suppress(OSError):
+            cfg.root_launch_file.unlink()
+        clear_runtime_files(cfg)
+        raise
+
+    # Remove the previous user-mode launch/state; keep root-launch.json so
+    # `quit` can ask the root helper to stop the service.
+    clear_runtime_files(cfg)
+    state = {
+        "running": True,
+        "managed": True,
+        "root": True,
+        "url": base,
+        "entry_url": entry_url,
+        "port": cfg.port,
+        "host": cfg.host,
+        "pid": pid,
+        "session": cfg.root_session,
+        "root_socket": cfg.root_tmux_socket,
+        "started_at": now_iso(),
+        "log": str(cfg.root_log),
+    }
+    write_state(cfg, state)
+    log_event(cfg, f"root DSH Web ready at {base} (pid={pid})")
+    ensure_notifier(cfg)
+    if was_browser:
+        try:
+            open_state_browser(cfg, state)
+        except ManagerError as exc:
+            log_event(cfg, f"browser did not reopen after root start: {exc}")
+            notify(cfg, APP_NAME, f"root DSH 已启动，但浏览器未能重新打开：{exc}", "normal")
+    return state
+
+
+def stop_root_locked(cfg: Config, notify_success: bool = True) -> bool:
+    state = read_state(cfg) or {}
+    launcher_exists = cfg.root_launch_file.exists()
+    was_running = bool(state.get("running")) or port_open(cfg.host, cfg.port) or launcher_exists
+    if not launcher_exists:
+        # Minimal launch data is enough for the stop helper.
+        write_root_launch(cfg, [])
+    _run_root_helper(cfg, "_root-stop", timeout=180.0)
+    close_dsh_browser(cfg)
+    stop_notifier(cfg)
+    clear_runtime_files(cfg)
+    for path in (cfg.root_launch_file, cfg.browser_pid_file):
+        with contextlib.suppress(OSError):
+            path.unlink()
+    if was_running:
+        log_event(cfg, "root DSH Web fully stopped")
+        if notify_success:
+            notify(
+                cfg,
+                APP_NAME,
+                "已彻底退出（root 模式）：后台 Web 服务与 DSH 终端已停止。",
+                "normal",
+            )
+    return was_running
+
+
+def stop_all_locked(
+    cfg: Config, notify_success: bool = True, close_browser: bool = True
+) -> bool:
+    state = read_state(cfg)
+    listener_before = listener_pid(cfg.port)
+    managed_before = session_exists(cfg)
+    was_running = (
+        managed_before
+        or bool(state and state.get("running"))
+        or (listener_before is not None and is_dsh_process(listener_before))
+    )
+
+    server_pid = read_pid_file(cfg.server_pid_file)
+    if managed_before:
+        log_event(cfg, "stopping managed DSH Web tmux session")
+        kill_tmux_session(cfg)
+        closed = wait_until_port_closed(cfg, 8.0)
+        if not closed and server_pid and is_dsh_process(server_pid):
+            _signal_listener(cfg, server_pid, signal.SIGTERM)
+            closed = wait_until_port_closed(cfg, 5.0)
+        if not closed:
+            closed = terminate_external_dsh(cfg, timeout=8.0)
+        if not closed:
+            tail = log_tail(cfg)
+            raise ManagerError(
+                f"无法停止端口 {cfg.port} 上的 DSH Web。"
+                + (f" 日志末尾：\n{tail}" if tail else f" 请查看日志：{cfg.web_log}")
+            )
+    elif port_open(cfg.host, cfg.port):
+        pid = listener_pid(cfg.port)
+        if pid is not None and is_dsh_process(pid):
+            log_event(cfg, f"stopping external DSH Web pid {pid}")
+            if not terminate_external_dsh(cfg, timeout=10.0):
+                raise ManagerError(f"无法停止外部 DSH Web 进程（端口 {cfg.port}）。")
+        elif pid is None:
+            if not wait_until_port_closed(cfg, 5.0):
+                raise ManagerError(
+                    f"端口 {cfg.port} 仍在监听，但无法定位进程；未执行强制终止。"
+                )
+        else:
+            # A different program owns the port now; it is not ours to kill.
+            log_event(
+                cfg,
+                f"port {cfg.port} is occupied by non-DSH pid {pid}; leaving it alone",
+            )
+
+    if close_browser:
+        close_dsh_browser(cfg)
+    stop_notifier(cfg)
+    clear_runtime_files(cfg)
+    if was_running:
+        log_event(cfg, "DSH Web fully stopped")
+        if notify_success:
+            notify(
+                cfg,
+                APP_NAME,
+                "已彻底退出：后台 Web 服务与 DSH 终端已停止。",
+                "normal",
+            )
+    return was_running
+
+
+def cmd_quit(cfg: Config, args) -> int:
+    with locked(cfg):
+        if root_mode_active(cfg):
+            was_running = stop_root_locked(cfg, notify_success=True)
+        else:
+            was_running = stop_all_locked(cfg, notify_success=True)
+    if was_running:
+        log_line("DeepSeek Harness Web 已彻底退出。")
+    else:
+        log_line("DeepSeek Harness Web 当前未运行。")
+    return 0
+
+
+def cmd_root_restart(cfg: Config, args) -> int:
+    with locked(cfg):
+        state = restart_as_root_locked(cfg)
+        base = str(state.get("url") or base_url(cfg))
+        notify(cfg, APP_NAME, f"已以 root 重启 DSH Web：{base}", "normal")
+        log_event(cfg, f"root-restarted DSH Web: {base}")
+    log_line(f"DeepSeek Harness Web 已以 root 重启：{base}")
+    return 0
+
+
+def cmd_restart(cfg: Config, args) -> int:
+    with locked(cfg):
+        state_before = read_state(cfg) or {}
+        if state_before.get("root") or (
+            not state_before and cfg.root_launch_file.exists()
+        ):
+            state = restart_as_root_locked(cfg)
+            base = str(state.get("url") or base_url(cfg))
+            notify(cfg, APP_NAME, f"Web 服务已以 root 重启：{base}", "normal")
+            log_event(cfg, f"root-restarted DSH Web: {base}")
+            log_line(f"DeepSeek Harness Web 已以 root 重启：{base}")
+            return 0
+        was_browser = firefox_running(cfg)
+        stop_all_locked(cfg, notify_success=False, close_browser=False)
+        if was_browser:
+            close_dsh_browser(cfg)
+        state = ensure_running(cfg)
+        ensure_notifier(cfg)
+        base = str(state.get("url") or base_url(cfg))
+        if was_browser:
+            try:
+                open_state_browser(cfg, state)
+            except ManagerError as exc:
+                log_event(cfg, f"browser did not reopen after restart: {exc}")
+                notify(cfg, APP_NAME, f"Web 服务已重启，但浏览器未能重新打开：{exc}", "normal")
+        notify(cfg, APP_NAME, f"Web 服务已重启：{base}", "normal")
+        log_event(cfg, f"restarted DSH Web: {base}")
+    log_line(f"DeepSeek Harness Web 已重启：{base}")
+    return 0
+
+
+TERMINAL_CANDIDATES = [
+    ("ptyxis", lambda tmux, title, attach: [tmux, "--new-window", "--title", title, "--", *attach]),
+    ("gnome-terminal", lambda tmux, title, attach: [tmux, "--window", f"--title={title}", "--", *attach]),
+    ("kgx", lambda tmux, title, attach: [tmux, "--title", title, "--", *attach]),
+    ("konsole", lambda tmux, title, attach: [tmux, "--new-tab", "-p", f"tabtitle={title}", "-e", *attach]),
+    ("xterm", lambda tmux, title, attach: [tmux, "-T", title, "-e", *attach]),
+    ("x-terminal-emulator", lambda tmux, title, attach: [tmux, "-e", *attach]),
+]
+
+
+def _open_terminal_window(
+    cfg: Config, attach: list[str], title: str, manual_hint: str
+) -> None:
+    if not (
+        os.environ.get("DISPLAY")
+        or os.environ.get("WAYLAND_DISPLAY")
+        or os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+    ):
+        raise ManagerError(
+            "当前没有图形桌面会话，无法打开终端窗口。"
+            f"可在终端手动运行：{manual_hint}"
+        )
+    errors: list[str] = []
+    for executable, builder in TERMINAL_CANDIDATES:
+        path = shutil.which(executable)
+        if not path:
+            continue
+        argv = builder(path, title, attach)
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=service_env(),
+                start_new_session=True,
+            )
+        except OSError as exc:
+            errors.append(f"{executable}: {exc}")
+            continue
+        time.sleep(0.7)
+        code = proc.poll()
+        if code is None or code == 0:
+            log_event(cfg, f"opened DSH terminal via {executable}")
+            return
+        errors.append(f"{executable}: 退出码 {code}")
+    raise ManagerError(
+        "无法打开终端窗口"
+        + (f"（{'；'.join(errors)}）" if errors else "（未找到 ptyxis 等终端程序）")
+        + f"。可手动运行：{manual_hint}"
+    )
+
+
+def launch_terminal(cfg: Config) -> None:
+    tmux = tmux_binary()
+    attach = [tmux, "-L", cfg.tmux_socket, "attach-session", "-t", cfg.session]
+    _open_terminal_window(
+        cfg,
+        attach,
+        "DSH 后台终端",
+        f"tmux -L {cfg.tmux_socket} attach-session -t {cfg.session}",
+    )
+
+
+def launch_root_terminal(cfg: Config) -> None:
+    sudo = shutil.which("sudo")
+    if not sudo:
+        raise ManagerError("找不到 sudo，无法打开 root 终端。")
+    tmux = tmux_binary()
+    attach = [
+        sudo,
+        "-p",
+        "DSH root 终端密码: ",
+        tmux,
+        "-L",
+        cfg.root_tmux_socket,
+        "attach-session",
+        "-t",
+        cfg.root_session,
+    ]
+    _open_terminal_window(
+        cfg,
+        attach,
+        "DSH root 后台终端",
+        f"sudo tmux -L {cfg.root_tmux_socket} attach-session -t {cfg.root_session}",
+    )
+
+
+def cmd_terminal(cfg: Config, args) -> int:
+    external_message = (
+        "当前 DSH Web 是由外部终端启动的实例，启动器没有它的后台终端。"
+        "请在右上角托盘菜单点“重启 Web 服务”，之后再打开 DSH 终端。"
+    )
+    with locked(cfg):
+        state = read_state(cfg)
+        running = bool(state and state.get("running")) and probe_dsh(
+            str(state.get("url") or base_url(cfg))
+        )
+        if running and state.get("root"):
+            ensure_notifier(cfg)
+            launch_root_terminal(cfg)
+            log_line(
+                "已在 root 终端中附加 DSH 后台会话。脱离会话请按 Ctrl-b，然后按 d。"
+            )
+            return 0
+        if not running and session_exists(cfg):
+            state = recover_managed(cfg)
+            running = state is not None
+        if running and not session_exists(cfg):
+            notify(cfg, APP_NAME, external_message, "normal")
+            log_line(external_message)
+            return 0
+        if not running:
+            state = ensure_running(cfg)
+            ensure_notifier(cfg)
+            if not session_exists(cfg):
+                notify(cfg, APP_NAME, external_message, "normal")
+                log_line(external_message)
+                return 0
+        else:
+            ensure_notifier(cfg)
+        launch_terminal(cfg)
+    log_line(
+        f"已在终端中附加 DSH 后台会话。脱离会话请按 Ctrl-b，然后按 d。"
+    )
+    return 0
+
+
+def collect_status(cfg: Config) -> dict:
+    state = read_state(cfg)
+    base = base_url(cfg)
+    running = False
+    managed = False
+    pid = None
+    session = None
+    log_path = None
+    root = False
+
+    if state and state.get("running"):
+        candidate = str(state.get("url") or base)
+        if probe_dsh(candidate):
+            running = True
+            managed = bool(state.get("managed"))
+            root = bool(state.get("root"))
+            pid = state.get("pid")
+            base = candidate
+            if managed:
+                session = cfg.root_session if root else cfg.session
+                log_path = str(cfg.root_log if root else cfg.web_log)
+
+    if not running and session_exists(cfg):
+        entry_url = extract_entry_url(read_web_log(cfg))
+        candidate = base_from_entry(entry_url) if entry_url else base
+        if probe_dsh(candidate):
+            running = True
+            managed = True
+            base = candidate
+            pid = read_pid_file(cfg.server_pid_file) or tmux_pane_pid(cfg)
+            session = cfg.session
+            log_path = str(cfg.web_log)
+
+    if not running:
+        pid_now = listener_pid(cfg.port)
+        if pid_now is not None and is_dsh_process(pid_now) and probe_dsh(base):
+            running = True
+            managed = False
+            pid = pid_now
+            base = base_url(cfg)
+        elif pid_now is None and port_open(cfg.host, cfg.port) and probe_dsh(base):
+            running = True
+            managed = False
+            base = base_url(cfg)
+
+    return {
+        "running": running,
+        "managed": managed,
+        "root": root,
+        "url": base,
+        "port": cfg.port,
+        "host": cfg.host,
+        "pid": pid if running else None,
+        "session": session,
+        "log": log_path,
+        "state_file": str(cfg.state_file),
+        "web_log": str(cfg.web_log),
+        "stale_state": bool(
+            state and state.get("running") and not running
+        ),
+    }
+
+
+def cmd_status(cfg: Config, args) -> int:
+    info = collect_status(cfg)
+    if args.json:
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+
+    if info["running"]:
+        if info["root"]:
+            mode = "root 后台托管"
+        else:
+            mode = "后台托管" if info["managed"] else "外部实例"
+        pid_text = f"，PID {info['pid']}" if info["pid"] else ""
+        log_line(f"DeepSeek Harness Web：运行中（{mode}{pid_text}）")
+        log_line(f"URL：{info['url']}")
+        if info["managed"]:
+            if info["root"]:
+                log_line(
+                    f"后台终端：sudo tmux -L {cfg.root_tmux_socket} attach-session -t {cfg.root_session}"
+                )
+                log_line(f"日志：{cfg.root_log}")
+            else:
+                log_line(f"后台终端：tmux -L {cfg.tmux_socket} attach-session -t {cfg.session}")
+                log_line(f"日志：{cfg.web_log}")
+        else:
+            log_line("提示：当前不是由启动器启动的实例；托盘“重启 Web 服务”可切换到后台托管模式。")
+    else:
+        log_line("DeepSeek Harness Web：未运行")
+        log_line(f"端口：{cfg.port}")
+        if info["stale_state"]:
+            log_line("检测到过期的运行状态文件；下次启动或退出时会自动清理。")
+    return 0
+
+
+def cmd_logs(cfg: Config, args) -> int:
+    state = read_state(cfg) or {}
+    log_path = cfg.root_log if state.get("root") and cfg.root_log.exists() else cfg.web_log
+    if not log_path.exists():
+        log_line(f"日志尚未生成：{log_path}")
+        return 0
+    if args.follow:
+        tail = shutil.which("tail")
+        if not tail:
+            raise ManagerError("找不到 tail 命令")
+        os.execv(tail, [tail, "-n", str(args.lines), "-f", str(log_path)])
+    text = log_path.read_text(encoding="utf-8", errors="replace")
+    rows = text.splitlines()
+    log_line(f"日志：{log_path}")
+    log_line("\n".join(rows[-args.lines :]))
+    return 0
+
+
+def _run_ctl(cfg: Config, command: str, timeout: float = 90.0) -> None:
+    ctl = str(Path(__file__).resolve())
+    try:
+        subprocess.run(
+            [ctl, command],
+            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            env=service_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log_event(cfg, f"notification helper could not run '{command}': {exc}")
+
+
+def notify_loop(cfg: Config) -> int:
+    """Resident notification in the notification area with a quit action.
+
+    GNOME Shell only scans extension directories at session start, so a brand
+    new tray extension cannot appear before the next login.  This fallback
+    keeps the "彻底退出" control available immediately in the notification
+    area; it exits on its own once the service stops or the notification is
+    dismissed.
+    """
+    if not cfg.notify_enabled or tray_extension_active(cfg):
+        return 0
+    notifier = cfg.notify_send
+    if not notifier:
+        return 0
+    if not port_open(cfg.host, cfg.port):
+        return 0
+
+    ensure_private_dir(cfg.state_dir)
+    own_pid = os.getpid()
+    atomic_write(cfg.notifier_pid_file, f"{own_pid}\n", 0o600)
+    log_event(cfg, f"notification helper started (pid {own_pid})")
+
+    summary = "DeepSeek Harness 正在后台运行"
+    body = "点击通知打开 Web 界面；要彻底停止后台服务与终端，请点“彻底退出”。"
+    argv = [notifier, "-a", APP_NAME, "-t", "0", "-u", "normal"]
+    if cfg.icon_path.is_file():
+        argv += ["-i", str(cfg.icon_path)]
+    argv += [
+        "-A",
+        "default=打开 DeepSeek Harness",
+        "-A",
+        "quit=彻底退出",
+        summary,
+        body,
+    ]
+
+    stopping = threading.Event()
+    finished = threading.Event()
+    current: dict[str, subprocess.Popen | None] = {"proc": None}
+
+    def terminate_current() -> None:
+        proc = current.get("proc")
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(OSError):
+                # notify-send traps SIGINT and closes the notification through
+                # its own D-Bus connection, which keeps the notification list
+                # from retaining a stale entry.
+                proc.send_signal(signal.SIGINT)
+
+    def handle_signal(signum, frame) -> None:
+        stopping.set()
+        terminate_current()
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        with contextlib.suppress(ValueError, OSError):
+            signal.signal(sig, handle_signal)
+
+    def state_running() -> bool:
+        state = read_state(cfg)
+        return bool(state and state.get("running"))
+
+    def watchdog() -> None:
+        while not finished.wait(1.0):
+            if stopping.is_set():
+                return
+            if not state_running():
+                stopping.set()
+                terminate_current()
+                return
+
+    watcher = threading.Thread(target=watchdog, name="dsh-notify-watch", daemon=True)
+    watcher.start()
+    try:
+        while not stopping.is_set():
+            if not state_running():
+                break
+            try:
+                proc = subprocess.Popen(
+                    argv,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    env=service_env(),
+                )
+            except OSError as exc:
+                log_event(cfg, f"notify-send failed to start: {exc}")
+                break
+            current["proc"] = proc
+            action = ""
+            try:
+                line = proc.stdout.readline() if proc.stdout else ""
+                action = line.strip()
+            except (OSError, ValueError):
+                action = ""
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                terminate_current()
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=1.5)
+            current["proc"] = None
+            if stopping.is_set() or not action:
+                break
+            log_event(cfg, f"notification action: {action}")
+            if action == "quit":
+                _run_ctl(cfg, "quit", timeout=40.0)
+                break
+            # The default action (clicking the notification body) opens/wakes
+            # the web UI.  Re-post the notification afterwards so the quit
+            # button stays available.
+            _run_ctl(cfg, "open", timeout=90.0)
+    finally:
+        finished.set()
+        terminate_current()
+        proc = current.get("proc")
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=1.5)
+        watcher.join(timeout=1.5)
+        with contextlib.suppress(OSError):
+            if read_pid_file(cfg.notifier_pid_file) == own_pid:
+                cfg.notifier_pid_file.unlink()
+    return 0
+
+
+def cmd_notify(cfg: Config, args) -> int:
+    return notify_loop(cfg)
+
+
+def _root_env_path(prefix: str | None, user_home: Path) -> str:
+    parts: list[str] = []
+    if prefix:
+        parts.append(str(Path(prefix).parent))
+    parts += [
+        str(user_home / ".local" / "bin"),
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]
+    existing = os.environ.get("PATH", "")
+    if existing:
+        parts.extend(existing.split(os.pathsep))
+    deduped: list[str] = []
+    for part in parts:
+        if part and part not in deduped:
+            deduped.append(part)
+    return os.pathsep.join(deduped)
+
+
+def _root_kill_dsh_on_port(host: str, port: int, timeout: float = 12.0) -> bool:
+    deadline = time.monotonic() + timeout
+    first_signal: dict[int, float] = {}
+    killed: set[int] = set()
+    while time.monotonic() < deadline:
+        if not port_open(host, port):
+            return True
+        pid = listener_pid(port)
+        if pid is None:
+            time.sleep(0.2)
+            continue
+        if not is_dsh_process(pid):
+            detail = process_cmdline(pid)[:160]
+            raise ManagerError(
+                f"端口 {port} 被非 DSH 进程占用（PID {pid}）：{detail}"
+            )
+        if pid not in first_signal:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                first_signal[pid] = time.monotonic()
+            except ProcessLookupError:
+                pass
+            except PermissionError as exc:
+                raise ManagerError(f"无权终止 DSH 进程 PID {pid}：{exc}") from exc
+        elif pid not in killed and time.monotonic() - first_signal[pid] > 5.0:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                killed.add(pid)
+            except ProcessLookupError:
+                pass
+            except PermissionError as exc:
+                raise ManagerError(f"无权强制终止 DSH 进程 PID {pid}：{exc}") from exc
+        time.sleep(0.2)
+    return not port_open(host, port)
+
+
+def _root_helper_start(data: dict) -> int:
+    if os.geteuid() != 0:
+        raise ManagerError("root helper 必须以 root 身份运行")
+    dsh_cmd = [str(value) for value in data.get("dsh_cmd") or []]
+    if not dsh_cmd:
+        raise ManagerError("root 启动信息缺少 dsh 命令")
+    try:
+        port = int(data["port"])
+        uid = int(data["user_uid"])
+        gid = int(data["user_gid"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ManagerError("root 启动信息不完整") from exc
+    host = str(data.get("host") or DEFAULT_HOST)
+    user_home = Path(str(data["user_home"]))
+    workdir = Path(str(data.get("workdir") or user_home))
+    dsh_home = Path(str(data.get("dsh_home") or user_home / ".dsh"))
+    log = Path(str(data["log"]))
+    socket = str(data.get("socket") or ROOT_TMUX_SOCKET)
+    session = str(data.get("session") or ROOT_SESSION)
+    try:
+        user_name = str(data.get("user_name") or pwd.getpwuid(uid).pw_name)
+    except KeyError:
+        user_name = "user"
+    tmux = shutil.which("tmux") or "/usr/bin/tmux"
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "HOME": str(user_home),
+            "DSH_HOME": str(dsh_home),
+            "USER": user_name,
+            "LOGNAME": user_name,
+            "PATH": _root_env_path(dsh_cmd[0], user_home),
+            "LANG": env.get("LANG") or "C.UTF-8",
+            "TERM": env.get("TERM") or "xterm-256color",
+            "SHELL": "/bin/bash",
+        }
+    )
+    env.pop("TMUX", None)
+    env.pop("TMUX_PANE", None)
+
+    # Replace an old root tmux server and any DSH Web (user or root) currently
+    # holding the port.  Non-DSH processes are never killed.
+    subprocess.run(
+        [tmux, "-L", socket, "kill-server"],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env,
+    )
+    if not _root_kill_dsh_on_port(host, port, timeout=12.0):
+        raise ManagerError(f"无法释放端口 {port}，root DSH 未启动。")
+
+    log.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not log.exists():
+        log.touch()
+    os.chown(log, uid, gid)
+    os.chmod(log, 0o600)
+
+    script = f"{shlex.join(dsh_cmd)} 2>&1 | tee -a {shlex.quote(str(log))}"
+    command = [
+        tmux,
+        "-L",
+        socket,
+        "-f",
+        "/dev/null",
+        "new-session",
+        "-d",
+        "-s",
+        session,
+        "-n",
+        "dsh-root",
+        "-c",
+        str(workdir),
+        "/bin/bash",
+        "-lc",
+        script,
+    ]
+    result = subprocess.run(
+        command,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=12,
+        env=env,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise ManagerError(f"无法启动 root tmux 会话：{detail or '未知错误'}")
+    return 0
+
+
+def _root_helper_stop(data: dict) -> int:
+    if os.geteuid() != 0:
+        raise ManagerError("root helper 必须以 root 身份运行")
+    try:
+        port = int(data.get("port") or DEFAULT_PORT)
+        uid = int(data.get("user_uid") or os.getuid())
+        gid = int(data.get("user_gid") or os.getgid())
+    except (TypeError, ValueError) as exc:
+        raise ManagerError("root 停止信息不完整") from exc
+    host = str(data.get("host") or DEFAULT_HOST)
+    socket = str(data.get("socket") or ROOT_TMUX_SOCKET)
+    dsh_home_raw = str(data.get("dsh_home") or "")
+    tmux = shutil.which("tmux") or "/usr/bin/tmux"
+
+    env = os.environ.copy()
+    env.pop("TMUX", None)
+    env.pop("TMUX_PANE", None)
+    subprocess.run(
+        [tmux, "-L", socket, "kill-server"],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env,
+    )
+    if port_open(host, port):
+        _root_kill_dsh_on_port(host, port, timeout=12.0)
+
+    # Root DSH writes its sessions/settings into the user's DSH_HOME; restore
+    # ownership so switching back to normal mode keeps working.
+    if dsh_home_raw:
+        dsh_home = Path(dsh_home_raw)
+    else:
+        dsh_home = None
+    if dsh_home is not None and dsh_home.exists() and dsh_home.resolve() not in (Path("/"), Path("/root")):
+        chown = shutil.which("chown") or "/usr/bin/chown"
+        subprocess.run(
+            [chown, "-R", f"{uid}:{gid}", str(dsh_home)],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=120,
+            env=env,
+        )
+    return 0
+
+
+def root_helper(action: str, launch_path: Path) -> int:
+    data = read_json_file(launch_path) or {}
+    if action == "_root-start":
+        return _root_helper_start(data)
+    if action == "_root-stop":
+        return _root_helper_stop(data)
+    raise ManagerError(f"未知 root 操作：{action}")
+
+
+def serve(launch_path: Path) -> int:
+    """Run inside the private tmux pane and supervise `dsh web`."""
+    data = read_json_file(launch_path)
+    if not data:
+        err_line(f"dsh-webctl: 无法读取启动信息 {launch_path}")
+        return 1
+    dsh_cmd = [str(x) for x in data.get("dsh_cmd") or []]
+    if not dsh_cmd:
+        err_line("dsh-webctl: 启动信息缺少 dsh_cmd")
+        return 1
+    workdir = Path(str(data.get("workdir") or HOME))
+    log_path = Path(str(data["log"]))
+    state_file = Path(str(data["state_file"]))
+    server_pid_file = Path(str(data["server_pid_file"]))
+    port = data.get("port")
+    host = data.get("host")
+
+    try:
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+        ensure_private_dir(log_path.parent)
+        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with contextlib.suppress(OSError):
+            os.chmod(log_path, 0o600)
+        log_handle = os.fdopen(fd, "a", encoding="utf-8", errors="replace", buffering=1)
+    except OSError as exc:
+        err_line(f"dsh-webctl: 无法打开日志 {log_path}: {exc}")
+        return 1
+
+    def emit(text: str) -> None:
+        line = f"{text}\n"
+        with contextlib.suppress(OSError, ValueError):
+            log_handle.write(line)
+            log_handle.flush()
+        with contextlib.suppress(OSError, ValueError):
+            sys.stdout.write(line)
+            sys.stdout.flush()
+
+    proc: subprocess.Popen | None = None
+    child_pid: int | None = None
+    reader: threading.Thread | None = None
+    exit_code: int | None = None
+    try:
+        emit(f"[dsh-web] 后台终端已启动（{host}:{port}）")
+        emit("[dsh-web] 按 Ctrl-b 再按 d 可脱离；关闭终端窗口不会停止 Web 服务。")
+        emit(f"[dsh-web] 日志：{log_path}")
+        proc = subprocess.Popen(
+            dsh_cmd,
+            cwd=str(workdir),
+            env=service_env(dsh_cmd[0]),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            start_new_session=True,
+        )
+        child_pid = proc.pid
+        atomic_write(server_pid_file, f"{child_pid}\n", 0o600)
+
+        def pump_output() -> None:
+            assert proc is not None and proc.stdout is not None
+            try:
+                for line in proc.stdout:
+                    emit(line.rstrip("\r\n"))
+            except (OSError, ValueError):
+                pass
+            finally:
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+
+        reader = threading.Thread(target=pump_output, name="dsh-output", daemon=True)
+        reader.start()
+
+        stopping = threading.Event()
+
+        def handle_signal(signum, frame) -> None:
+            stopping.set()
+
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(sig, handle_signal)
+
+        term_at: float | None = None
+        kill_sent = False
+        while proc.poll() is None:
+            if stopping.is_set():
+                if term_at is None:
+                    term_at = time.monotonic()
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        os.killpg(proc.pid, signal.SIGTERM)
+                elif not kill_sent and time.monotonic() - term_at > 6.0:
+                    kill_sent = True
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+            time.sleep(0.2)
+        exit_code = proc.wait()
+    except OSError as exc:
+        emit(f"[dsh-web] 启动 dsh web 失败：{exc}")
+        exit_code = 1
+    except Exception as exc:  # keep the pane/log useful
+        emit(f"[dsh-web] 运行出错：{exc}")
+        exit_code = 1
+    finally:
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=3)
+        if reader is not None:
+            reader.join(timeout=3.0)
+        emit(f"[dsh-web] 服务已停止（退出码 {exit_code}）")
+        if child_pid is not None:
+            current_state = read_json_file(state_file)
+            if current_state and str(current_state.get("pid")) == str(child_pid):
+                with contextlib.suppress(OSError):
+                    state_file.unlink()
+            current_pid = read_pid_file(server_pid_file)
+            if current_pid == child_pid:
+                with contextlib.suppress(OSError):
+                    server_pid_file.unlink()
+        with contextlib.suppress(OSError):
+            log_handle.close()
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="dsh-webctl",
+        description="DeepSeek Harness Web 桌面后台服务控制器",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    open_parser = subparsers.add_parser(
+        "open", help="启动（或唤醒）Web 服务并在默认浏览器中打开"
+    )
+    open_parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="仅启动/接管服务并更新托盘状态，不打开浏览器",
+    )
+
+    subparsers.add_parser("terminal", help="打开附加到后台 DSH 会话的终端")
+    subparsers.add_parser("restart", help="重启后台 Web 服务（不自动打开浏览器）")
+    subparsers.add_parser(
+        "root-restart", help="以 root 权限重启 DSH Web（需要管理员授权）"
+    )
+    subparsers.add_parser(
+        "quit", aliases=["stop"], help="彻底退出：停止 Web 服务与后台终端"
+    )
+
+    status_parser = subparsers.add_parser("status", help="显示运行状态")
+    status_parser.add_argument("--json", action="store_true", help="以 JSON 输出")
+
+    logs_parser = subparsers.add_parser("logs", help="查看 DSH Web 日志")
+    logs_parser.add_argument("-n", "--lines", type=int, default=80, help="显示尾部行数")
+    logs_parser.add_argument("-f", "--follow", action="store_true", help="持续跟踪日志")
+
+    serve_parser = subparsers.add_parser("_serve", help="内部：后台终端守护进程")
+    serve_parser.add_argument("--launch", required=True, help=argparse.SUPPRESS)
+
+    notify_parser = subparsers.add_parser(
+        "_notify", help="内部：通知栏“彻底退出”按钮"
+    )
+    notify_parser.set_defaults(_internal=True)
+
+    for name in ("_root-start", "_root-stop"):
+        root_parser = subparsers.add_parser(name, help="内部：root 模式服务管理")
+        root_parser.add_argument("--launch", required=True, help=argparse.SUPPRESS)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "_serve":
+        try:
+            return serve(Path(args.launch))
+        except Exception as exc:
+            err_line(f"dsh-webctl: {exc}")
+            return 1
+    if args.command in ("_root-start", "_root-stop"):
+        try:
+            return root_helper(args.command, Path(args.launch))
+        except ManagerError as exc:
+            err_line(f"dsh-webctl: {exc}")
+            return 1
+        except Exception:
+            err_line(traceback.format_exc())
+            return 1
+
+    cfg: Config | None = None
+    try:
+        cfg = Config()
+        if args.command == "open":
+            return cmd_open(cfg, args)
+        if args.command == "terminal":
+            return cmd_terminal(cfg, args)
+        if args.command == "restart":
+            return cmd_restart(cfg, args)
+        if args.command == "root-restart":
+            return cmd_root_restart(cfg, args)
+        if args.command in ("quit", "stop"):
+            return cmd_quit(cfg, args)
+        if args.command == "status":
+            return cmd_status(cfg, args)
+        if args.command == "logs":
+            return cmd_logs(cfg, args)
+        if args.command == "_notify":
+            return cmd_notify(cfg, args)
+        parser.error(f"未知命令：{args.command}")
+        return 2
+    except ManagerError as exc:
+        if cfg is not None and args.command not in ("_serve", "_notify"):
+            log_event(cfg, f"{args.command} failed: {exc}")
+            notify(cfg, APP_NAME, str(exc), "critical")
+        err_line(f"dsh-webctl: {exc}")
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        details = traceback.format_exc()
+        if cfg is not None and args.command not in ("_serve", "_notify"):
+            log_event(cfg, f"{args.command} crashed: {exc}\n{details}")
+            notify(
+                cfg,
+                APP_NAME,
+                f"内部错误：{exc}。详情见 {cfg.manager_log}",
+                "critical",
+            )
+        err_line(details)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

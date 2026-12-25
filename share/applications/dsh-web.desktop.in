@@ -1,0 +1,34 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=DeepSeek Harness
+GenericName=AI Agent Workbench
+GenericName[zh_CN]=AI 智能体工作台
+Comment=Start DeepSeek Harness Web in a background terminal and open its UI
+Comment[zh_CN]=后台启动 DeepSeek Harness 的终端并打开 Web 界面
+Exec=@HOME@/.local/bin/dsh-webctl open
+Icon=dsh-web
+Terminal=false
+Categories=Development;
+Keywords=DeepSeek;Harness;DSH;AI;Agent;Web;
+Actions=terminal;restart;root-restart;quit;
+
+[Desktop Action terminal]
+Name=Open DSH Background Terminal
+Name[zh_CN]=打开 DSH 后台终端
+Exec=@HOME@/.local/bin/dsh-webctl terminal
+
+[Desktop Action restart]
+Name=Restart Web Service
+Name[zh_CN]=重启 Web 服务
+Exec=@HOME@/.local/bin/dsh-webctl restart
+
+[Desktop Action root-restart]
+Name=Restart DSH as root
+Name[zh_CN]=以 root 重启 DSH
+Exec=@HOME@/.local/bin/dsh-webctl root-restart
+
+[Desktop Action quit]
+Name=Quit DeepSeek Harness
+Name[zh_CN]=彻底退出
+Exec=@HOME@/.local/bin/dsh-webctl quit
