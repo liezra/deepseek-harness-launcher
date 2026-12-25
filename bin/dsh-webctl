@@ -28,7 +28,10 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 
 
@@ -42,6 +45,12 @@ ROOT_TMUX_SOCKET = "dsh-web-root"
 DEFAULT_START_TIMEOUT = 60.0
 TRAY_UUID = "dsh-web-tray@local"
 FIREFOX_PROFILE_NAME = "firefox-profile"
+API_COOKIE_FILE_NAME = "api-cookie.json"
+DASHBOARD_TIMEOUT = 5.0
+DASHBOARD_TASK_LIMIT = 8
+VERSION_RE = re.compile(
+    r"\b(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?(?:\+[0-9A-Za-z.-]+)?)\b"
+)
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 ENTRY_RE = re.compile(r"^\s*dsh web:\s*(https?://\S+)\s*$", re.MULTILINE)
@@ -225,6 +234,7 @@ class Config:
         self.notifier_pid_file = self.state_dir / "notifier.pid"
         self.browser_pid_file = self.state_dir / "browser.pid"
         self.root_launch_file = self.state_dir / "root-launch.json"
+        self.api_cookie_file = self.state_dir / API_COOKIE_FILE_NAME
 
         state_home = Path(
             os.environ.get("XDG_STATE_HOME") or HOME / ".local" / "state"
@@ -310,7 +320,12 @@ def read_state(cfg: Config) -> dict | None:
 
 
 def clear_runtime_files(cfg: Config) -> None:
-    for path in (cfg.state_file, cfg.server_pid_file, cfg.launch_file):
+    for path in (
+        cfg.state_file,
+        cfg.server_pid_file,
+        cfg.launch_file,
+        cfg.api_cookie_file,
+    ):
         with contextlib.suppress(OSError):
             path.unlink()
 
@@ -1766,6 +1781,645 @@ def cmd_terminal(cfg: Config, args) -> int:
     return 0
 
 
+class _DashboardApiError(RuntimeError):
+    """An expected failure while reading the local DSH dashboard RPC."""
+
+    def __init__(self, message: str, *, auth: bool = False) -> None:
+        super().__init__(message)
+        self.auth = auth
+
+
+def _dashboard_locale() -> str:
+    raw = (_env("LC_ALL") or _env("LC_MESSAGES") or _env("LANG") or "").strip()
+    tag = raw.split(".", 1)[0].split("@", 1)[0].replace("_", "-")
+    if not tag or tag.upper() in ("C", "POSIX"):
+        return "en-US"
+    parts = tag.split("-")
+    if len(parts) == 1:
+        return parts[0].lower()
+    return f"{parts[0].lower()}-{parts[1].upper()}"
+
+
+def _localized_text(value, locale: str) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    if isinstance(value, dict):
+        primary = locale.split("-", 1)[0]
+        for key in (locale, primary, "zh", "en", "zh-CN", "en-US"):
+            candidate = value.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+        for candidate in value.values():
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+    return None
+
+
+def _package_version_for(exe: str) -> str | None:
+    try:
+        target = Path(exe).resolve()
+    except OSError:
+        return None
+    for directory in (target.parent, *target.parents):
+        package = directory / "package.json"
+        if not package.is_file():
+            continue
+        try:
+            data = json.loads(package.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict) and data.get("name") == "@deepseek-ai/dsh":
+            version = data.get("version")
+            if isinstance(version, str) and version.strip():
+                return version.strip()
+    return None
+
+
+def detect_dsh_version(cfg: Config) -> str | None:
+    try:
+        prefix = resolve_dsh(cfg)
+    except ManagerError:
+        return None
+    if len(prefix) == 1:
+        version = _package_version_for(prefix[0])
+        if version:
+            return version
+        try:
+            result = subprocess.run(
+                [prefix[0], "--version"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+                stdin=subprocess.DEVNULL,
+                env=service_env(),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        match = VERSION_RE.search(f"{result.stdout}\n{result.stderr}")
+        return match.group(1) if match else None
+
+    for candidate in sorted(
+        HOME.glob(".npm/_npx/*/node_modules/.bin/dsh"),
+        key=lambda path: path.stat().st_mtime if path.exists() else 0,
+        reverse=True,
+    ):
+        version = _package_version_for(str(candidate))
+        if version:
+            return version
+    return None
+
+
+def _money_symbol(currency: str) -> str:
+    code = currency.strip().upper()
+    if code == "CNY":
+        return "¥"
+    if code == "USD":
+        return "$"
+    return f"{code} " if code else ""
+
+
+def _decimal_amount(value) -> Decimal | None:
+    try:
+        amount = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    return amount if amount.is_finite() else None
+
+
+def _format_money(amount: str, currency: str) -> str:
+    text = str(amount).strip()
+    symbol = _money_symbol(currency)
+    parsed = _decimal_amount(text)
+    if parsed is None:
+        return f"{symbol}{text}" if text else "—"
+    rounded = parsed.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if rounded == 0 and parsed != 0:
+        rendered = f"{parsed.quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP):,.4f}"
+    else:
+        rendered = f"{rounded:,.2f}"
+    return f"{symbol}{rendered}"
+
+
+def _wallet_entries(raw) -> list[dict]:
+    entries: list[dict] = []
+    if not isinstance(raw, list):
+        return entries
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        currency = str(item.get("currency") or "").strip().upper()
+        balance = item.get("balance")
+        if not currency or not isinstance(balance, (str, int, float)):
+            continue
+        entries.append(
+            {
+                "currency": currency,
+                "balance": str(balance),
+                "display": _format_money(str(balance), currency),
+            }
+        )
+    return entries
+
+
+def _wallet_nonzero(entry: dict) -> bool:
+    amount = _decimal_amount(entry.get("balance"))
+    if amount is not None:
+        return amount != 0
+    return str(entry.get("balance", "")).strip() not in ("", "0")
+
+
+def _balance_payload(value) -> dict:
+    if value is None:
+        return {
+            "status": "signed-out",
+            "display": "未登录",
+            "wallets": [],
+            "bonus": [],
+        }
+    if not isinstance(value, dict):
+        return {
+            "status": "unavailable",
+            "display": "—",
+            "wallets": [],
+            "bonus": [],
+        }
+    status = value.get("status")
+    if status == "failed":
+        return {
+            "status": "failed",
+            "display": "获取失败",
+            "wallets": [],
+            "bonus": [],
+        }
+    if status != "ready":
+        return {
+            "status": "unavailable",
+            "display": "—",
+            "wallets": [],
+            "bonus": [],
+        }
+    wallets = _wallet_entries(value.get("value"))
+    bonus = _wallet_entries(value.get("bonusWallets"))
+    main_display = " + ".join(entry["display"] for entry in wallets) or "—"
+    positive_bonus = [entry for entry in bonus if _wallet_nonzero(entry)]
+    display = main_display
+    if positive_bonus:
+        display += "（赠金 " + " + ".join(entry["display"] for entry in positive_bonus) + "）"
+    payload = {
+        "status": "ready",
+        "display": display,
+        "wallets": wallets,
+        "bonus": bonus,
+    }
+    if wallets:
+        payload["currency"] = wallets[0]["currency"]
+        payload["amount"] = wallets[0]["balance"]
+    return payload
+
+
+def _catalog_default_selection(catalog: dict | None) -> dict:
+    if isinstance(catalog, dict):
+        default = catalog.get("default")
+        if isinstance(default, dict):
+            return default
+    return {}
+
+
+def _catalog_model(catalog: dict, selection: dict, locale: str) -> dict | None:
+    provider = selection.get("provider")
+    model_id = selection.get("model")
+    if not isinstance(provider, str) or not isinstance(model_id, str):
+        return None
+    group = None
+    model = None
+    groups = catalog.get("groups")
+    if isinstance(groups, list):
+        for candidate in groups:
+            if not isinstance(candidate, dict) or candidate.get("id") != provider:
+                continue
+            group = candidate
+            models = candidate.get("models")
+            if isinstance(models, list):
+                for entry in models:
+                    if isinstance(entry, dict) and entry.get("id") == model_id:
+                        model = entry
+                        break
+            break
+
+    provider_name = _localized_text(group.get("name"), locale) if group else None
+    name = _localized_text(model.get("name"), locale) if model else None
+    version = None
+    reasoning_effort = (
+        selection.get("reasoningEffort")
+        if isinstance(selection.get("reasoningEffort"), str)
+        else None
+    )
+    reasoning_effort_name = None
+    if model:
+        badge = model.get("badge")
+        if isinstance(badge, dict):
+            version = _localized_text(badge.get("text"), locale)
+        reasoning = model.get("reasoning")
+        if isinstance(reasoning, dict):
+            default_effort = reasoning.get("defaultEffort")
+            if reasoning_effort is None and isinstance(default_effort, str):
+                reasoning_effort = default_effort
+            efforts = reasoning.get("efforts")
+            if reasoning_effort and isinstance(efforts, list):
+                for effort in efforts:
+                    if isinstance(effort, dict) and effort.get("id") == reasoning_effort:
+                        reasoning_effort_name = _localized_text(
+                            effort.get("name"), locale
+                        )
+                        break
+    if reasoning_effort_name is None and reasoning_effort:
+        reasoning_effort_name = reasoning_effort
+    return {
+        "provider": provider,
+        "provider_name": provider_name,
+        "id": model_id,
+        "name": name or model_id,
+        "version": version,
+        "reasoning_effort": reasoning_effort,
+        "reasoning_effort_name": reasoning_effort_name,
+    }
+
+
+def _session_is_subagent(session: dict) -> bool:
+    projections = session.get("projections")
+    values = projections.get("values") if isinstance(projections, dict) else None
+    return isinstance(values, dict) and isinstance(values.get("subagent"), dict)
+
+
+def _session_title(session: dict, locale: str) -> str | None:
+    projections = session.get("projections")
+    values = projections.get("values") if isinstance(projections, dict) else None
+    if not isinstance(values, dict):
+        return None
+    title = values.get("title")
+    if isinstance(title, str) and title.strip():
+        return title.strip()
+    subagent = values.get("subagent")
+    if isinstance(subagent, dict):
+        label = _localized_text(subagent.get("label"), locale)
+        if label:
+            return label
+    return None
+
+
+def _session_selection(session: dict) -> dict:
+    projections = session.get("projections")
+    values = projections.get("values") if isinstance(projections, dict) else None
+    selection = values.get("modelSelection") if isinstance(values, dict) else None
+    if isinstance(selection, dict):
+        for key in ("next", "lastUsed"):
+            candidate = selection.get(key)
+            if isinstance(candidate, dict) and isinstance(candidate.get("model"), str):
+                return candidate
+    return {}
+
+
+def _dashboard_tasks(sessions_value, locale: str) -> tuple[list[dict] | None, dict]:
+    items = (
+        sessions_value.get("items") if isinstance(sessions_value, dict) else None
+    )
+    if not isinstance(items, list):
+        return None, {}
+    running = [
+        session
+        for session in items
+        if isinstance(session, dict) and session.get("running") is True
+    ]
+
+    def updated_at(session: dict) -> float:
+        value = session.get("updatedAt")
+        return float(value) if isinstance(value, (int, float)) else 0.0
+
+    running.sort(key=updated_at, reverse=True)
+    top_level = [session for session in running if not _session_is_subagent(session)]
+    selected = top_level if top_level else running
+    selection = _session_selection(selected[0]) if selected else {}
+    tasks: list[dict] = []
+    for session in selected[:DASHBOARD_TASK_LIMIT]:
+        task = {
+            "id": str(session.get("sessionId") or ""),
+            "title": _session_title(session, locale) or "未命名任务",
+        }
+        updated = session.get("updatedAt")
+        if isinstance(updated, (int, float)):
+            task["updated_at"] = updated
+        tasks.append(task)
+    return tasks, selection
+
+
+class _DshDashboardApi:
+    """Small authenticated client for the local DSH Web RPC."""
+
+    def __init__(
+        self,
+        cfg: Config,
+        base: str,
+        entry_url: str,
+        version: str | None,
+    ) -> None:
+        self.cfg = cfg
+        self.base = base if base.endswith("/") else base + "/"
+        self.version = version or "0.0.0"
+        self.token = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(entry_url).query
+        ).get("token", [None])[0]
+        self.cookie: str | None = None
+
+    @staticmethod
+    def _opener():
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirect()
+        )
+
+    def _cached_cookie(self) -> str | None:
+        data = read_json_file(self.cfg.api_cookie_file)
+        if not data or data.get("base") != self.base:
+            return None
+        cookie = data.get("cookie")
+        return cookie if isinstance(cookie, str) and cookie.strip() else None
+
+    def _store_cookie(self, cookie: str) -> None:
+        try:
+            atomic_write(
+                self.cfg.api_cookie_file,
+                json.dumps(
+                    {
+                        "base": self.base,
+                        "cookie": cookie,
+                        "obtained_at": now_iso(),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
+                0o600,
+            )
+        except (ManagerError, OSError):
+            pass
+
+    def _connect(self) -> str:
+        if not self.token:
+            raise _DashboardApiError("no launch token", auth=True)
+        query = urllib.parse.urlencode(
+            {"token": self.token, "interactions": "none"}
+        )
+        url = urllib.parse.urljoin(self.base, "connect") + "?" + query
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "dsh-webctl/1.1"}
+        )
+        cookie_header = None
+        try:
+            with self._opener().open(request, timeout=6.0) as response:
+                cookie_header = response.headers.get("set-cookie")
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            try:
+                cookie_header = exc.headers.get("set-cookie")
+            finally:
+                exc.close()
+            if code not in (301, 302, 303, 307, 308) or not cookie_header:
+                raise _DashboardApiError(
+                    f"connect HTTP {code}", auth=True
+                ) from None
+        except Exception:
+            raise _DashboardApiError("connect failed", auth=True) from None
+        if not cookie_header:
+            raise _DashboardApiError("connect returned no cookie", auth=True)
+        cookie = cookie_header.split(";", 1)[0].strip()
+        if "=" not in cookie:
+            raise _DashboardApiError(
+                "connect returned an invalid cookie", auth=True
+            )
+        return cookie
+
+    def authenticate(self, force: bool = False) -> None:
+        if self.cookie and not force:
+            return
+        if not force:
+            cached = self._cached_cookie()
+            if cached:
+                self.cookie = cached
+                return
+        cookie = self._connect()
+        self._store_cookie(cookie)
+        self.cookie = cookie
+
+    def client_metadata(self) -> dict:
+        offset = datetime.now().astimezone().utcoffset()
+        return {
+            "version": self.version,
+            "locale": _dashboard_locale(),
+            "timezoneOffsetSeconds": int(offset.total_seconds()) if offset else 0,
+        }
+
+    def call(self, endpoint: str, args: dict, timeout: float = DASHBOARD_TIMEOUT):
+        if not self.cookie:
+            raise _DashboardApiError("not authenticated", auth=True)
+        rpc_id = str(uuid.uuid4())
+        body = {
+            "type": "client-request",
+            "rpcId": rpc_id,
+            "method": endpoint,
+            "payload": {"args": args},
+        }
+        request = urllib.request.Request(
+            urllib.parse.urljoin(self.base, "api/" + endpoint),
+            data=json.dumps(body).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "dsh-webctl/1.1",
+                "Cookie": self.cookie,
+            },
+        )
+        try:
+            with self._opener().open(request, timeout=timeout) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            with contextlib.suppress(Exception):
+                exc.read(1024)
+            exc.close()
+            raise _DashboardApiError(
+                f"HTTP {code}", auth=code in (401, 403)
+            ) from None
+        except Exception:
+            raise _DashboardApiError("request failed", auth=False) from None
+        try:
+            data = json.loads(raw.decode("utf-8", "replace"))
+        except json.JSONDecodeError:
+            raise _DashboardApiError("invalid response", auth=False) from None
+        if not isinstance(data, dict) or data.get("type") != "server-response":
+            raise _DashboardApiError("unexpected response", auth=False)
+        if data.get("rpcId") != rpc_id:
+            raise _DashboardApiError("response id mismatch", auth=False)
+        result = data.get("result")
+        if not isinstance(result, dict):
+            raise _DashboardApiError("missing result", auth=False)
+        if result.get("ok") is True:
+            return result.get("value")
+        if result.get("ok") is False:
+            error = result.get("error") if isinstance(result.get("error"), dict) else {}
+            raise _DashboardApiError(
+                str(error.get("code") or "rpc error"), auth=False
+            )
+        raise _DashboardApiError("invalid result", auth=False)
+
+    def _fetch_once(self) -> tuple[dict, dict]:
+        calls = {
+            "sessions": ("session/list", {"_request": {}}, 4.0),
+            "catalog": ("models/catalog", {}, 4.0),
+            "balance": (
+                "account/getBalance",
+                {"client": self.client_metadata()},
+                6.0,
+            ),
+        }
+        results: dict = {}
+        errors: dict = {}
+        with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+            futures = {
+                pool.submit(self.call, endpoint, args, timeout): name
+                for name, (endpoint, args, timeout) in calls.items()
+            }
+            for future, name in futures.items():
+                try:
+                    results[name] = future.result()
+                except _DashboardApiError as exc:
+                    errors[name] = exc
+                except Exception:
+                    errors[name] = _DashboardApiError("call failed", auth=False)
+        return results, errors
+
+    def fetch(self) -> tuple[dict, dict]:
+        self.authenticate()
+        results, errors = self._fetch_once()
+        if any(exc.auth for exc in errors.values()):
+            self.authenticate(force=True)
+            results, errors = self._fetch_once()
+        if errors and all(exc.auth for exc in errors.values()):
+            raise _DashboardApiError("authentication failed", auth=True)
+        return results, errors
+
+
+def collect_dashboard(cfg: Config) -> dict:
+    info = collect_status(cfg)
+    running = bool(info["running"])
+    managed = bool(info["managed"])
+    root = bool(info["root"])
+    base = str(info["url"] or base_url(cfg))
+    state = read_state(cfg) or {}
+    version = detect_dsh_version(cfg)
+    payload = {
+        "running": running,
+        "managed": managed,
+        "root": root,
+        "url": base,
+        "harness_version": version,
+        "auth": "not-needed" if not running else "unavailable",
+        "account": {"status": "unknown"},
+        "balance": {
+            "status": "unavailable",
+            "display": "—",
+            "wallets": [],
+            "bonus": [],
+        },
+        "model": None,
+        "tasks": [] if not running else None,
+        "generated_at": now_iso(),
+    }
+    if not running:
+        return payload
+
+    entry_url = ""
+    if state.get("running") and isinstance(state.get("entry_url"), str):
+        entry_url = state["entry_url"]
+    if not entry_url and managed:
+        log_path = cfg.root_log if root else cfg.web_log
+        entry_url = extract_entry_url(read_log_file(log_path)) or ""
+    if not entry_url or "token=" not in entry_url:
+        return payload
+
+    api = _DshDashboardApi(cfg, base, entry_url, version)
+    if not api.token:
+        return payload
+    try:
+        results, errors = api.fetch()
+    except _DashboardApiError:
+        payload["auth"] = "error"
+        return payload
+    payload["auth"] = "ok"
+
+    locale = _dashboard_locale()
+    catalog = results.get("catalog")
+    if not isinstance(catalog, dict):
+        catalog = None
+    if "sessions" not in errors:
+        tasks, session_selection = _dashboard_tasks(results.get("sessions"), locale)
+        payload["tasks"] = tasks
+    else:
+        session_selection = {}
+    if catalog is not None:
+        selection = session_selection or _catalog_default_selection(catalog)
+        payload["model"] = _catalog_model(catalog, selection, locale)
+    if "balance" not in errors:
+        payload["balance"] = _balance_payload(results.get("balance"))
+        payload["account"]["status"] = {
+            "ready": "signed-in",
+            "signed-out": "signed-out",
+            "failed": "unknown",
+        }.get(str(payload["balance"].get("status")), "unknown")
+    return payload
+
+
+def cmd_dashboard(cfg: Config, args) -> int:
+    info = collect_dashboard(cfg)
+    if args.json:
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+    if not info["running"]:
+        log_line("DeepSeek Harness Web：未运行")
+        if info.get("harness_version"):
+            log_line(f"Harness 版本：{info['harness_version']}")
+        return 0
+    mode = (
+        "root 后台托管"
+        if info["root"]
+        else ("后台托管" if info["managed"] else "外部实例")
+    )
+    log_line(f"DeepSeek Harness：运行中（{mode}）")
+    log_line(f"URL：{info['url']}")
+    log_line(f"账户余额：{info['balance'].get('display', '—')}")
+    log_line(f"Harness 版本：{info['harness_version'] or '—'}")
+    model = info.get("model")
+    if isinstance(model, dict):
+        version = model.get("version") or "—"
+        effort = (
+            model.get("reasoning_effort_name")
+            or model.get("reasoning_effort")
+            or "—"
+        )
+        name = model.get("name") or model.get("id") or "—"
+        log_line(f"当前模型：{name}（版本 {version}，推理等级 {effort}）")
+    else:
+        log_line("当前模型：—")
+    tasks = info.get("tasks")
+    if tasks:
+        log_line("正在执行的任务：")
+        for task in tasks:
+            log_line(f"  - {task.get('title')}")
+    elif tasks is None:
+        log_line("正在执行的任务：无法读取")
+    return 0
+
+
 def collect_status(cfg: Config) -> dict:
     state = read_state(cfg)
     base = base_url(cfg)
@@ -2403,6 +3057,13 @@ def build_parser() -> argparse.ArgumentParser:
     status_parser = subparsers.add_parser("status", help="显示运行状态")
     status_parser.add_argument("--json", action="store_true", help="以 JSON 输出")
 
+    dashboard_parser = subparsers.add_parser(
+        "dashboard", help="显示仪表盘数据（余额、模型、版本、运行中任务）"
+    )
+    dashboard_parser.add_argument(
+        "--json", action="store_true", help="以 JSON 输出"
+    )
+
     logs_parser = subparsers.add_parser("logs", help="查看 DSH Web 日志")
     logs_parser.add_argument("-n", "--lines", type=int, default=80, help="显示尾部行数")
     logs_parser.add_argument("-f", "--follow", action="store_true", help="持续跟踪日志")
@@ -2455,6 +3116,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_quit(cfg, args)
         if args.command == "status":
             return cmd_status(cfg, args)
+        if args.command == "dashboard":
+            return cmd_dashboard(cfg, args)
         if args.command == "logs":
             return cmd_logs(cfg, args)
         if args.command == "_notify":

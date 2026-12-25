@@ -90,6 +90,19 @@ fi
 
 if [ -d "$SCRIPT_DIR/gnome-extension" ] && [ -f "$SCRIPT_DIR/gnome-extension/metadata.json" ]; then
     say "安装 GNOME 顶栏托盘扩展（$EXT_UUID）"
+    EXT_PREVIOUSLY_INSTALLED=0
+    EXT_WAS_ENABLED=0
+    if [ -d "$EXT_DEST" ]; then
+        EXT_PREVIOUSLY_INSTALLED=1
+    fi
+    if command -v gnome-extensions >/dev/null 2>&1; then
+        if gnome-extensions list 2>/dev/null | grep -qx "$EXT_UUID"; then
+            EXT_PREVIOUSLY_INSTALLED=1
+        fi
+        if gnome-extensions list --enabled 2>/dev/null | grep -qx "$EXT_UUID"; then
+            EXT_WAS_ENABLED=1
+        fi
+    fi
     case "$EXT_DEST" in
         "$HOME/.local/share/gnome-shell/extensions/"*) ;;
         *) die "拒绝写入异常扩展路径：$EXT_DEST" ;;
@@ -130,7 +143,11 @@ PY
     if command -v gnome-extensions >/dev/null 2>&1; then
         gnome-extensions enable "$EXT_UUID" >/dev/null 2>&1 || true
     fi
-    if command -v gnome-extensions >/dev/null 2>&1 &&
+    if [ "$EXT_PREVIOUSLY_INSTALLED" = "1" ] && [ "$EXT_WAS_ENABLED" = "1" ]; then
+        say "托盘扩展文件已更新。"
+        say "GNOME Shell 只在登录时加载扩展代码：请注销并重新登录一次，新的仪表盘菜单才会生效。"
+        say "当前会话仍由旧版托盘/通知栏控制；后台服务不受影响。"
+    elif command -v gnome-extensions >/dev/null 2>&1 &&
         gnome-extensions list --enabled 2>/dev/null | grep -qx "$EXT_UUID"; then
         say "托盘扩展已在本会话激活。"
     else

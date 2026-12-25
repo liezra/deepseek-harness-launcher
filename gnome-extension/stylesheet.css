@@ -1,18 +1,95 @@
-/* DeepSeek Harness tray indicator */
+/* DeepSeek Harness tray dashboard */
 
 .dsh-status-item {
+  padding-top: 10px;
+  padding-bottom: 10px;
+}
+
+.dsh-status-box {
+  width: 360px;
+}
+
+.dsh-header-row {
+  spacing: 8px;
+}
+
+.dsh-status-title {
+  font-size: 1.05em;
+  font-weight: 700;
+}
+
+.dsh-state-badge {
+  font-size: 0.85em;
+  font-weight: 600;
+  opacity: 0.72;
+}
+
+.dsh-status-url {
+  font-size: 0.85em;
+  opacity: 0.62;
+}
+
+.dsh-metrics {
+  padding-top: 8px;
+}
+
+.dsh-metric-row {
+  padding-top: 1px;
+  padding-bottom: 1px;
+}
+
+.dsh-metric-label {
+  font-size: 0.9em;
+  opacity: 0.66;
+}
+
+.dsh-metric-value {
+  font-size: 0.95em;
+  font-weight: 600;
+}
+
+.dsh-task-heading-item {
+  padding-top: 8px;
+  padding-bottom: 2px;
+}
+
+.dsh-task-heading {
+  font-size: 0.8em;
+  font-weight: 700;
+  opacity: 0.58;
+}
+
+.dsh-task-item {
   padding-top: 8px;
   padding-bottom: 8px;
 }
 
-.dsh-status-box {
-  spacing: 2px;
+.dsh-task-icon {
+  font-size: 0.85em;
+  opacity: 0.85;
 }
 
-.dsh-status-title {
-  font-weight: 700;
+.dsh-task-title {
+  font-size: 0.95em;
+  font-weight: 600;
 }
 
-.dsh-status-url {
-  font-size: 0.9em;
+.dsh-task-hint {
+  font-size: 0.8em;
+  opacity: 0.56;
+}
+
+.dsh-task-chevron {
+  font-size: 1.35em;
+  opacity: 0.45;
+}
+
+.dsh-overflow-item {
+  padding-top: 2px;
+  padding-bottom: 8px;
+}
+
+.dsh-overflow-label {
+  font-size: 0.82em;
+  opacity: 0.58;
 }

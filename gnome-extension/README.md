@@ -17,9 +17,20 @@ GNOME Shell top-bar tray indicator for the DeepSeek Harness Web service.
 - Changes are picked up by `Gio.FileMonitor` on the runtime directory (for the
   `dsh-web` directory appearing/disappearing) and on `dsh-web/` itself, with a
   1500 ms polling fallback.
-- The disabled status row shows `DSH Web · 运行中` (or `DSH Web · 运行中（root）`
-  when `state.root` is true) and the URL from `state.url`
-  (default `http://127.0.0.1:3080`), wrapped to keep the menu narrow.
+- The menu is a compact dashboard:
+  - header: `DeepSeek Harness` plus a `运行中` / `运行中（root）` badge and the
+    URL from `state.url` (default `http://127.0.0.1:3080`), wrapped to keep the
+    menu narrow;
+  - rows: `账户余额`, `Harness 版本`, `当前模型`, `模型版本`, `推理等级`;
+  - a `正在执行的任务` section appears only when `dsh-webctl dashboard --json`
+    reports running tasks (up to 3 rows, plus an overflow line). Each task row
+    is clickable and calls `dsh-webctl open` to wake the Web UI;
+  - action items below the dashboard.
+- Dashboard data is loaded asynchronously when the menu opens by running
+  `dsh-webctl dashboard --json` with `Gio.Subprocess` (stdout captured, no shell);
+  cached values are shown immediately while the refresh runs. Values are `…`
+  while loading and `—` when unavailable; a failed balance query is shown as
+  `获取失败`, never as zero.
 - Menu actions, in order (the manager path is resolved from
   `GLib.get_home_dir()` at load time):
   1. `打开 DeepSeek Harness` → `$HOME/.local/bin/dsh-webctl open`
@@ -34,8 +45,8 @@ GNOME Shell top-bar tray indicator for the DeepSeek Harness Web service.
   pruned from `org.gnome.shell enabled-extensions`, so upgrading the extension
   (or its UUID) cannot leave duplicate tray icons behind.
 - `以 root 重启 DSH` delegates to `dsh-webctl root-restart`, which uses
-  `pkexec`/polkit for authentication; the status row shows a `root` suffix while
-  `state.root` is true.
+  `pkexec`/polkit for authentication; the header badge shows `运行中（root）`
+  while `state.root` is true.
 - The icon is `icons/dsh-web-symbolic.svg` (16px whale adapted from the official
   DSH favicon), loaded with `Gio.icon_new_for_string()` and styled with
   `system-status-icon` so GNOME recolors it for the top bar.
@@ -47,9 +58,11 @@ startup**. A newly copied extension UUID is not discovered by the running shell:
 
 - `gnome-extensions info/enable dsh-web-tray@local` reports that the
   extension does not exist until the shell restarts.
-- `org.gnome.Shell.Extensions.ReloadExtension` is deprecated and returns
-  `NOT_SUPPORTED`; `InstallRemoteExtension` only downloads from
+- `org.gnome.Shell.Extensions.ReloadExtension` is not implemented (the running
+  shell answers `UnknownMethod`); `InstallRemoteExtension` only downloads from
   extensions.gnome.org; `org.gnome.Shell.Eval` is disabled.
+- Disabling and re-enabling an extension through D-Bus does not reload its ES
+  module or metadata in the running shell either.
 - `gnome-extensions install` copies the bundle but does not notify the shell.
 
 Therefore the UUID has been appended to
@@ -66,7 +79,8 @@ next shell start (extension ES modules are imported once per shell process).
 
 ## Files
 
-- `extension.js` – `Extension` class, panel indicator, state monitoring, menu.
+- `extension.js` – `Extension` class, panel indicator, state monitoring,
+  dashboard fetch/rendering and task rows.
 - `metadata.json` – UUID, name, description, `shell-version` 45–51.
-- `stylesheet.css` – status row typography/spacing.
+- `stylesheet.css` – dashboard header, metric rows and task row typography.
 - `icons/dsh-web-symbolic.svg` – symbolic 16px whale icon.
