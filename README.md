@@ -5,7 +5,7 @@
 ## 安装
 
 ```bash
-git clone <本仓库地址> deepseek-harness-launcher
+git clone https://github.com/liezra/deepseek-harness-launcher.git
 cd deepseek-harness-launcher
 bash install.sh
 ```
