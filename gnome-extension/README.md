@@ -44,6 +44,11 @@ GNOME Shell top-bar tray indicator for the DeepSeek Harness Web service.
 - On enable, stale enabled UUIDs from older `dsh-web-tray@*` installations are
   pruned from `org.gnome.shell enabled-extensions`, so upgrading the extension
   (or its UUID) cannot leave duplicate tray icons behind.
+- GNOME Shell 51 removed the GObject `spacing` property from `St.BoxLayout`;
+  the dashboard sets box spacing through the CSS `spacing` property in
+  `stylesheet.css` instead of constructor properties. Passing `spacing` to
+  `St.BoxLayout` makes extension enable fail with
+  `No property spacing on StBoxLayout`.
 - `以 root 重启 DSH` delegates to `dsh-webctl root-restart`, which uses
   `pkexec`/polkit for authentication; the header badge shows `运行中（root）`
   while `state.root` is true.

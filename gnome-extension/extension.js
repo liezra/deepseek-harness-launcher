@@ -180,14 +180,12 @@ export default class DshWebTrayExtension extends Extension {
         const statusBox = new St.BoxLayout({
             ...VERTICAL_BOX_PROPS,
             x_expand: true,
-            spacing: 4,
             style_class: 'dsh-status-box',
         });
         statusBox.set_width(MENU_WIDTH);
 
         const headerRow = new St.BoxLayout({
             x_expand: true,
-            spacing: 8,
             style_class: 'dsh-header-row',
         });
         this._statusLabel = new St.Label({
@@ -218,13 +216,11 @@ export default class DshWebTrayExtension extends Extension {
         const metricsBox = new St.BoxLayout({
             ...VERTICAL_BOX_PROPS,
             x_expand: true,
-            spacing: 6,
             style_class: 'dsh-metrics',
         });
         for (const metric of METRIC_DEFINITIONS) {
             const row = new St.BoxLayout({
                 x_expand: true,
-                spacing: 12,
                 style_class: 'dsh-metric-row',
             });
             const label = new St.Label({
@@ -302,13 +298,12 @@ export default class DshWebTrayExtension extends Extension {
 
     _createTaskItem() {
         const item = new PopupMenu.PopupBaseMenuItem({
-            style_class: 'popup-menu-item dsh-task-item',
+            style_class: 'dsh-task-item',
         });
         item.can_focus = true;
 
         const box = new St.BoxLayout({
             x_expand: true,
-            spacing: 10,
             style_class: 'dsh-task-box',
         });
         const icon = new St.Label({
@@ -319,7 +314,6 @@ export default class DshWebTrayExtension extends Extension {
         const textBox = new St.BoxLayout({
             ...VERTICAL_BOX_PROPS,
             x_expand: true,
-            spacing: 1,
             style_class: 'dsh-task-text',
         });
         const titleLabel = new St.Label({

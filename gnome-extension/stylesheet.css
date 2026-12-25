@@ -1,4 +1,6 @@
-/* DeepSeek Harness tray dashboard */
+/* DeepSeek Harness tray dashboard.
+ * GNOME Shell 51 removed the GObject `spacing` property from St.BoxLayout;
+ * box spacing is set with the CSS `spacing` property instead. */
 
 .dsh-status-item {
   padding-top: 10px;
@@ -6,7 +8,7 @@
 }
 
 .dsh-status-box {
-  width: 360px;
+  spacing: 4px;
 }
 
 .dsh-header-row {
@@ -31,9 +33,11 @@
 
 .dsh-metrics {
   padding-top: 8px;
+  spacing: 6px;
 }
 
 .dsh-metric-row {
+  spacing: 12px;
   padding-top: 1px;
   padding-bottom: 1px;
 }
@@ -62,6 +66,14 @@
 .dsh-task-item {
   padding-top: 8px;
   padding-bottom: 8px;
+}
+
+.dsh-task-box {
+  spacing: 10px;
+}
+
+.dsh-task-text {
+  spacing: 1px;
 }
 
 .dsh-task-icon {

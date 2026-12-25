@@ -183,6 +183,7 @@ root 模式下，**彻底退出** 和 **重启 Web 服务** 也会通过 `pkexec
 - **浏览器要求连接令牌**：仅发生在接管外部实例时（没有 token URL）。点托盘/通知栏的 **重启 Web 服务** 后重新打开，启动器会自动使用新 token。
 - **仪表盘显示 `—` / “获取失败” / 看不到正在执行的任务**：确认当前是托管模式、DSH 已登录 DeepSeek 账号且服务正常运行；可运行 `dsh-webctl dashboard`（或加 `--json`）查看。外部实例没有 launch token，无法读取这些数据，点 **重启 Web 服务** 迁移即可。若只有余额失败而模型/任务正常，通常是 DeepSeek 账户接口暂时不可用；失败不会被显示成 0。
 - **更新后右上角菜单还是旧样式**：GNOME Shell 在登录时加载扩展代码；注销并重新登录一次后新仪表盘才会出现（当前会话不会重新加载扩展 JS）。
+- **右上角没有鲸鱼图标 / 扩展状态为 ERROR**：运行 `gnome-extensions info dsh-web-tray@local` 查看状态；可再用 `gdbus call --session --dest org.gnome.Shell.Extensions --object-path /org/gnome/Shell/Extensions --method org.gnome.Shell.Extensions.GetExtensionErrors dsh-web-tray@local` 查看错误。GNOME 51 会缓存已加载的扩展代码，更新扩展或修复后必须注销并重新登录一次；此时 `dsh-webctl dashboard` 仍可正常读取后台数据。
 - **点击任务后打开了 Web，但没有自动定位到该任务**：DSH Web 目前不支持按会话深链，点击任务会唤起 Web；打开后在会话列表中选择对应任务即可。
 - **“以 root 重启”没反应或提示授权失败**：确认系统有可用的 polkit 认证代理；取消管理员授权不会改变当前服务。需要 root 时可在终端直接运行 `dsh-webctl root-restart` 查看错误。
 - **root 模式下退出仍提示授权**：停止 root 服务必须通过 pkexec，属于正常行为；取消授权会保留服务与网页。
